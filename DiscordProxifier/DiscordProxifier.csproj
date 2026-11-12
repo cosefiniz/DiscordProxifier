@@ -237,6 +237,7 @@
     <Compile Include="UI\Glass\GlassSurface.cs" />
     <Compile Include="UI\Glass\GlassTheme.cs" />
     <Compile Include="UI\Glass\GlassToast.cs" />
+    <Compile Include="UI\Glass\GlassTrayMenu.cs" />
     <Compile Include="UI\Glass\GlassWindow.cs" />
     <Compile Include="UI\Glass\Strings.GlassMain.cs" />
     <Compile Include="UI\Glass\Strings.GlassWindows.cs" />

@@ -27,14 +27,22 @@ namespace DiscordUnblocker
             exit.Click += (s, e) => app.Exit();
             menu = new ContextMenuStrip { Renderer = new DarkMenuRenderer(), Font = Theme.Body };
             menu.Items.AddRange(new ToolStripItem[] { status, new ToolStripSeparator(), connect, switchMode, launch, new ToolStripSeparator(), show, exit });
+            // Liquid Glass: its own glass menu on right-click; classic: the dark menu strip.
+            bool glass = app.Config.Appearance != "classic";
             icon = new NotifyIcon
             {
                 Icon = new Icon(BorderlessWindow.AppIcon, SystemInformation.SmallIconSize),
                 Text = "Discord Proxifier",
-                ContextMenuStrip = menu,
+                ContextMenuStrip = glass ? null : menu,
                 Visible = true
             };
             icon.DoubleClick += (s, e) => app.ShowFromTray();
+            if (glass)
+                icon.MouseUp += (s, e) =>
+                {
+                    if (e.Button == MouseButtons.Right)
+                        Glass.GlassTrayMenu.ShowAt(app, Cursor.Position.X, Cursor.Position.Y);
+                };
             ApplyTexts();
         }
 
