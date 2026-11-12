@@ -58,6 +58,8 @@ namespace DiscordUnblocker
                     return new AppError(code, arg, ErrorAction.AddBridges, ErrorAction.SwitchMode);
                 case "DP-202":
                     return new AppError(code, arg, ErrorAction.Retry, ErrorAction.OpenLogs);
+                case "DP-203":
+                    return new AppError(code, arg, ErrorAction.SwitchMode, ErrorAction.AddBridges, ErrorAction.OpenLogs);
                 case "DP-301":
                     return new AppError(code, arg, ErrorAction.SwitchMode, ErrorAction.Retry);
                 case "DP-302":

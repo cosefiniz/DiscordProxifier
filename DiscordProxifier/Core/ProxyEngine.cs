@@ -334,6 +334,7 @@ namespace DiscordUnblocker
 
         TaskCompletionSource<bool> bootstrapped;
         static readonly Regex BootstrapRe = new Regex(@"Bootstrapped (\d+)%");
+        string bridgeKind; // the built-in bridge type of the current attempt, null without bridges
         int controlPort;
         string cookieFile;
 
@@ -382,7 +383,7 @@ namespace DiscordUnblocker
             if (m.Success)
             {
                 Percent = int.Parse(m.Groups[1].Value);
-                Progress = L.F("progress.tor", Percent);
+                Progress = bridgeKind == null ? L.F("progress.tor", Percent) : L.F("progress.tor.bridge", bridgeKind, Percent);
                 if (Percent == 100)
                     bootstrapped?.TrySetResult(true);
             }
@@ -431,14 +432,126 @@ namespace DiscordUnblocker
                 yield return $"ClientTransportPlugin conjure exec {dir}conjure-client.exe -registerURL https://registration.refraction.network/api";
         }
 
+        // Tor's own built-in bridges (Data\bridges.json, from the Tor Project's Moat API,
+        // shipped and updated through the manifest). Kinds in the order they are tried.
+        public static readonly string[] BuiltinKinds = { "obfs4", "snowflake", "meek" };
+
+        public static Dictionary<string, string[]> LoadBuiltinBridges(string dataDir)
+        {
+            var result = new Dictionary<string, string[]>();
+            try
+            {
+                string path = Path.Combine(dataDir, "bridges.json");
+                if (!File.Exists(path))
+                    return result;
+                var o = Newtonsoft.Json.Linq.JObject.Parse(File.ReadAllText(path));
+                foreach (string kind in BuiltinKinds)
+                {
+                    Newtonsoft.Json.Linq.JToken tok = o[kind];
+                    if (tok == null)
+                        continue;
+                    // An array of bridge lines (a single line may also come as a plain string).
+                    IEnumerable<string> raw = tok is Newtonsoft.Json.Linq.JArray arr ? arr.Select(t => (string)t) : new[] { (string)tok };
+                    string[] lines = raw.Where(l => !string.IsNullOrWhiteSpace(l)).Select(l => l.Trim()).Distinct().ToArray();
+                    if (lines.Length > 0)
+                        result[kind] = lines;
+                }
+            }
+            catch { }
+            return result;
+        }
+
+        // One way of starting Tor: without bridges, with the user's bridges, or with one kind of
+        // built-in bridge. Stall: give up when the bootstrap percentage hasn't moved for this long.
+        class Attempt
+        {
+            public string Kind;      // null = no bridges, "custom" = the user's own, else a built-in kind
+            public string[] Bridges;
+            public TimeSpan Total, Stall;
+        }
+
+        // Without bridges first; if Tor is blocked (stuck or exits), the built-in bridges in turn.
+        // The kind that worked is remembered and tried first next time. The user's own bridges,
+        // when set, are used alone (as before).
         public override async Task StartAsync(int socksPort, Configuration cfg, CancellationToken ct)
+        {
+            var plan = new List<Attempt>();
+            string[] own = ParseBridges(cfg.TorBridges);
+            Dictionary<string, string[]> builtin = own.Length == 0 && cfg.TorAutoBridges ? LoadBuiltinBridges(dataDir) : new Dictionary<string, string[]>();
+            if (own.Length > 0)
+                plan.Add(new Attempt { Kind = "custom", Bridges = own, Total = TimeSpan.FromSeconds(240), Stall = TimeSpan.Zero });
+            else if (builtin.Count == 0)
+                plan.Add(new Attempt { Total = TimeSpan.FromSeconds(120), Stall = TimeSpan.Zero });
+            else
+            {
+                plan.Add(new Attempt { Total = TimeSpan.FromSeconds(90), Stall = TimeSpan.FromSeconds(35) });
+                foreach (string kind in BuiltinKinds.Where(builtin.ContainsKey))
+                {
+                    bool slow = kind != "obfs4"; // snowflake/meek take longer to start
+                    plan.Add(new Attempt
+                    {
+                        Kind = kind,
+                        Bridges = builtin[kind],
+                        Total = TimeSpan.FromSeconds(slow ? 150 : 100),
+                        Stall = TimeSpan.FromSeconds(slow ? 70 : 45),
+                    });
+                }
+                Attempt remembered = plan.FirstOrDefault(a => a.Kind != null && a.Kind == cfg.TorAutoBridge);
+                if (remembered != null)
+                {
+                    plan.Remove(remembered);
+                    plan.Insert(0, remembered);
+                }
+            }
+
+            ProxyFailure last = null;
+            for (int i = 0; i < plan.Count; i++)
+            {
+                Attempt a = plan[i];
+                ct.ThrowIfCancellationRequested();
+                if (a.Kind == null && plan.Count > 1 && Environment.GetEnvironmentVariable("DISCORDPROXIFIER_TOR_BLOCK_DIRECT") == "1")
+                {
+                    // Test hook: behave as if this network blocked Tor without bridges.
+                    logger.Log("Tor: test mode, skipping the attempt without bridges", LogType.WARNING);
+                    last = new ProxyFailure("DP-201", null, "test: Tor without bridges blocked");
+                    continue;
+                }
+                try
+                {
+                    await RunAttemptAsync(a, socksPort, cfg, ct);
+                    if (a.Kind != "custom" && cfg.TorAutoBridge != a.Kind && plan.Count > 1)
+                    {
+                        cfg.TorAutoBridge = a.Kind;
+                        cfg.Save();
+                    }
+                    if (a.Kind != null && a.Kind != "custom")
+                        logger.Log($"Tor: connected through the built-in {a.Kind} bridges");
+                    return;
+                }
+                catch (ProxyFailure f)
+                {
+                    last = f;
+                    if (plan.Count == 1)
+                        throw;
+                    string next = i < plan.Count - 1 ? "trying " + (plan[i + 1].Kind ?? "without bridges") : "no more bridges to try";
+                    logger.Log($"Tor: {(a.Kind == null ? "without bridges" : a.Kind + " bridges")} didn't work ({f.Message}); {next}", LogType.WARNING);
+                    base.Stop();
+                }
+            }
+            if (plan.Count > 1)
+                throw new ProxyFailure("DP-203", null, "Tor couldn't connect, even with the built-in bridges");
+            throw last ?? new ProxyFailure("DP-201", null, "Tor did not connect");
+        }
+
+        async Task RunAttemptAsync(Attempt a, int socksPort, Configuration cfg, CancellationToken ct)
         {
             string torDir = Path.Combine(dataDir, "Tor");
             string dataDirectory = Path.Combine(torDir, "data");
             Directory.CreateDirectory(dataDirectory);
             EnsurePortFree(socksPort);
 
-            string[] bridges = ParseBridges(cfg.TorBridges);
+            string[] bridges = a.Bridges ?? new string[0];
+            bridgeKind = a.Kind == null || a.Kind == "custom" ? null : a.Kind;
             var torrc = new StringBuilder();
             torrc.AppendLine($"SocksPort 127.0.0.1:{socksPort}");
             torrc.AppendLine($"DataDirectory {dataDirectory}");
@@ -455,25 +568,41 @@ namespace DiscordUnblocker
                     torrc.AppendLine(line);
                 foreach (string b in bridges)
                     torrc.AppendLine("Bridge " + b);
-                logger.Log($"Tor: using {bridges.Length} bridge(s)");
+                logger.Log(bridgeKind == null ? $"Tor: using {bridges.Length} bridge(s)" : $"Tor: trying the built-in {bridgeKind} bridges ({bridges.Length})");
             }
             File.WriteAllText(Path.Combine(torDir, "torrc"), torrc.ToString());
 
-            bootstrapped = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            bootstrapped = done;
             Percent = 0;
-            Progress = L.F("progress.tor", 0);
+            Progress = bridgeKind == null ? L.F("progress.tor", 0) : L.F("progress.tor.bridge", bridgeKind, 0);
             ct.ThrowIfCancellationRequested();
             process = Launch(Path.Combine(torDir, "tor.exe"), "-f torrc", torDir);
-            process.Exited += (s, e) => bootstrapped.TrySetResult(false);
+            process.Exited += (s, e) => done.TrySetResult(false);
 
-            // Bridges (especially snowflake) can take minutes to bootstrap.
-            TimeSpan timeout = TimeSpan.FromSeconds(bridges.Length > 0 ? 240 : 120);
-            using (ct.Register(() => bootstrapped.TrySetCanceled()))
+            // Bridges (especially snowflake) can take minutes to bootstrap; a stalled attempt
+            // (no progress for a.Stall) gives way to the next one sooner.
+            var started = DateTime.Now;
+            var lastMove = DateTime.Now;
+            int lastPercent = -1;
+            using (ct.Register(() => done.TrySetCanceled()))
             {
-                Task done = await Task.WhenAny(bootstrapped.Task, Task.Delay(timeout));
-                if (done != bootstrapped.Task)
-                    throw new ProxyFailure("DP-201", null, $"Tor did not finish bootstrapping in {timeout.TotalSeconds}s");
-                if (!await bootstrapped.Task)
+                while (!done.Task.IsCompleted)
+                {
+                    await Task.WhenAny(done.Task, Task.Delay(1000));
+                    if (done.Task.IsCompleted)
+                        break;
+                    if (Percent != lastPercent)
+                    {
+                        lastPercent = Percent;
+                        lastMove = DateTime.Now;
+                    }
+                    if (DateTime.Now - started > a.Total)
+                        throw new ProxyFailure("DP-201", null, $"Tor did not finish bootstrapping in {a.Total.TotalSeconds}s");
+                    if (a.Stall > TimeSpan.Zero && DateTime.Now - lastMove > a.Stall)
+                        throw new ProxyFailure("DP-201", null, $"Tor stalled at {Percent}% for {a.Stall.TotalSeconds}s");
+                }
+                if (!await done.Task)
                     throw new ProxyFailure("DP-202", null, "Tor exited during bootstrap");
             }
             if (!await WaitForPortAsync(socksPort, TimeSpan.FromSeconds(10), ct))

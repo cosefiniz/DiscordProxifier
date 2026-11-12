@@ -322,6 +322,7 @@ namespace DiscordUnblocker
             if (missing.Count > 0)
                 await Updater.EnsureFilesAsync(m);
             bool dllUpdated = await Updater.UpdateDllAsync(m);
+            await Updater.UpdateBridgesAsync(m);
             if (!AppSetup.HasDll)
                 ShowError(AppError.For("DP-502"));
 

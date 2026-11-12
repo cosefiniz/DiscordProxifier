@@ -39,6 +39,10 @@ namespace DiscordUnblocker
 
         // Tor mode: bridge lines from bridges.torproject.org, one per line.
         public string TorBridges { get; set; }
+        // Without own bridges: if Tor is blocked, try Tor's built-in bridges (Data\bridges.json).
+        public bool TorAutoBridges { get; set; } = true;
+        // The built-in bridge kind that worked last ("obfs4", "snowflake", "meek"); null = none needed.
+        public string TorAutoBridge { get; set; }
 
         static string FilePath => Path.Combine(AppContext.BaseDirectory, "Config.json");
 

@@ -324,6 +324,8 @@ namespace DiscordUnblocker.Glass
 
             Section(page, "settings.tor");
             g = Group(page);
+            ToggleRow(g, "settings.tor.auto", "settings.tor.auto.sub", cfg.TorAutoBridges, v => cfg.TorAutoBridges = v);
+            g = Group(page);
             var stack = new StackPanel { Margin = new Thickness(0, 6, 0, 8) };
             stack.Children.Add(Tx(G.Text("", TextStyle.Body), "settings.bridges"));
             bridges = new GlassField(true, true, 108) { Margin = new Thickness(0, 9, 0, 0) };

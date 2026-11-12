@@ -48,6 +48,7 @@ $entries = [ordered]@{
     'wireproxy.exe'   = (OldVersion 'wireproxy.exe' '1')
     'x64/version.dll' = $dllVersion
     'x86/version.dll' = $dllVersion
+    'bridges.json'    = ((Get-Content (Join-Path $dist 'bridges.json') -Raw | ConvertFrom-Json).fetched)
 }
 
 $files = [ordered]@{}

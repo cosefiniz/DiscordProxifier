@@ -51,7 +51,7 @@ namespace DiscordUnblocker
         readonly ToggleSwitch notifySound;
         readonly TextLine hGeneral, hWarp, hTor, hAdvanced, lLanguage, lEndpoint, hintEndpoint, lBridges, hintBridges, lHttp, lSocks, portError, endpointError, footer;
         readonly SegmentSwitch language;
-        readonly ToggleSwitch startup, launchAfter, shortcuts, fallback;
+        readonly ToggleSwitch startup, launchAfter, shortcuts, fallback, torAuto;
         readonly ThemedTextBox endpoint, bridges, httpPort, socksPort;
         readonly FlatButton done, openFolder, makeShortcut;
         readonly TextLine hUpdates, lTor, sTor, lApp, sApp, hTrouble, sTrouble;
@@ -136,6 +136,7 @@ namespace DiscordUnblocker
             endpointError = Error();
 
             hTor = Header();
+            torAuto = Toggle(cfg.TorAutoBridges, v => cfg.TorAutoBridges = v);
             lBridges = Muted();
             bridges = new ThemedTextBox(true) { Height = Theme.S(76) };
             bridges.Box.Text = (cfg.TorBridges ?? "").Replace("\r\n", "\n").Replace("\n", "\r\n");
@@ -324,6 +325,7 @@ namespace DiscordUnblocker
             lEndpoint.Text = L.T("settings.endpoint");
             hintEndpoint.Text = L.T("settings.endpoint.hint");
             hTor.Text = L.T("settings.tor");
+            torAuto.Text = L.T("settings.tor.auto");
             lBridges.Text = L.T("settings.bridges");
             hintBridges.Text = L.T("settings.bridges.hint");
             hUpdates.Text = L.T("settings.updates");
@@ -430,6 +432,8 @@ namespace DiscordUnblocker
 
             place(hTor, Theme.S(24));
             y += Theme.S(6);
+            place(torAuto, Theme.S(26));
+            y += Theme.S(8);
             place(lBridges, Theme.S(22));
             place(bridges, Theme.S(76));
             y += Theme.S(2);

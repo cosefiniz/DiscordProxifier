@@ -66,7 +66,7 @@ namespace DiscordUnblocker
 
         // Keys in manifest.files, relative to Data\.
         // gost.exe stays in the manifest only for 2.1/2.2.0 clients; this version doesn't use it.
-        public static readonly string[] DataFiles = { "Tor.zip", "wgcf.exe", "wireproxy.exe", "x64/version.dll", "x86/version.dll" };
+        public static readonly string[] DataFiles = { "Tor.zip", "wgcf.exe", "wireproxy.exe", "x64/version.dll", "x86/version.dll", "bridges.json" };
 
         static HttpClient Client(TimeSpan timeout)
         {
@@ -148,7 +148,7 @@ namespace DiscordUnblocker
                 string target = Path.Combine(dataDir, key.Replace('/', '\\'));
                 if (key == "Tor.zip" && File.Exists(Path.Combine(dataDir, "Tor", "tor.exe")))
                     continue;
-                if (File.Exists(target))
+                if (File.Exists(target) || m.Get(key) == null)
                     continue;
                 if (await DownloadVerifiedAsync(m.Get(key), target) && key == "Tor.zip")
                     InstallTorZip(target, m.Get(key).Version);
@@ -254,6 +254,8 @@ namespace DiscordUnblocker
             foreach (string key in DataFiles)
             {
                 ManifestFile f = m.Get(key);
+                if (f == null && key == "bridges.json")
+                    continue; // not published by older manifests
                 string path = System.IO.Path.Combine(dataDir, key.Replace('/', '\\'));
                 if (key == "Tor.zip")
                 {
@@ -265,6 +267,23 @@ namespace DiscordUnblocker
                     bad.Add(key);
             }
             return bad;
+        }
+
+        // ---------- Tor's built-in bridges (updated automatically) ----------
+
+        // Replaces Data\bridges.json when the published list differs (verified by SHA256).
+        public async Task<bool> UpdateBridgesAsync(Manifest m)
+        {
+            ManifestFile f = m.Get("bridges.json");
+            if (f == null)
+                return false;
+            string path = Path.Combine(dataDir, "bridges.json");
+            if (File.Exists(path) && Sha256(path).Equals(f.Sha256, StringComparison.OrdinalIgnoreCase))
+                return false;
+            bool ok = await DownloadVerifiedAsync(f, path);
+            if (ok)
+                logger.Log("Tor built-in bridges updated (" + f.Version + ")");
+            return ok;
         }
 
         // ---------- version.dll (updated automatically) ----------
