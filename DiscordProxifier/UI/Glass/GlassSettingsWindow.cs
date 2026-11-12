@@ -322,6 +322,26 @@ namespace DiscordUnblocker.Glass
             g.AddRow(Label("settings.endpoint", null), endpoint);
             endpointNote = Note(page, null);
 
+            g = Group(page);
+            ToggleRow(g, "settings.warp.scan", "settings.warp.scan.sub", cfg.WarpAutoScan, v => cfg.WarpAutoScan = v);
+            if (!string.IsNullOrWhiteSpace(cfg.WarpAutoEndpoint))
+            {
+                // The address the scan found; "Forget" goes back to Cloudflare's default (rescans if blocked).
+                TextBlock found = G.Text(L.F("settings.warp.found", cfg.WarpAutoEndpoint), TextStyle.Body);
+                texts.Add(() => G.SetText(found, string.IsNullOrWhiteSpace(cfg.WarpAutoEndpoint) ? "" : L.F("settings.warp.found", cfg.WarpAutoEndpoint)));
+                GlassButton forget = SmallButton("settings.warp.rescan", Glyph.Refresh);
+                forget.Click += () =>
+                {
+                    if (preview)
+                        return;
+                    cfg.WarpAutoEndpoint = null;
+                    Save();
+                    forget.IsEnabled = false;
+                    G.SetText(found, L.T("settings.warp.scan.sub"));
+                };
+                g.AddRow(found, forget);
+            }
+
             Section(page, "settings.tor");
             g = Group(page);
             ToggleRow(g, "settings.tor.auto", "settings.tor.auto.sub", cfg.TorAutoBridges, v => cfg.TorAutoBridges = v);

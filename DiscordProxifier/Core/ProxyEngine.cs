@@ -641,6 +641,8 @@ namespace DiscordUnblocker
         {
             if (line.Contains("Routine:") || line.Contains("UAPI:") || line.Contains("worker"))
                 return false;
+            if (scanning)
+                return false; // the scan logs one line per candidate itself
             // After the first successful handshake WireGuard repeats handshakes and keepalives
             // every couple of minutes; they only add noise.
             return !(HandshakeSeen && (line.Contains("handshake") || line.Contains("keepalive")));
@@ -681,17 +683,26 @@ namespace DiscordUnblocker
 
             // The default endpoint (engage.cloudflareclient.com:2408) is blocked by some ISPs;
             // an override such as 162.159.192.1:2408 or another WARP port can get around that.
+            // The user's own override wins; otherwise one the scan found earlier.
+            string endpoint = !string.IsNullOrWhiteSpace(cfg.WarpEndpoint) ? cfg.WarpEndpoint.Trim()
+                : !string.IsNullOrWhiteSpace(cfg.WarpAutoEndpoint) ? cfg.WarpAutoEndpoint.Trim() : null;
+            if (endpoint != null)
+                logger.Log($"WARP: endpoint {(endpoint == cfg.WarpAutoEndpoint ? "found by scan" : "override")} {endpoint}");
+            await LaunchWithEndpointAsync(socksPort, endpoint, ct);
+        }
+
+        // Writes the active profile (with an endpoint override, or the profile's own one when
+        // null) and starts wireproxy on socksPort.
+        async Task LaunchWithEndpointAsync(int socksPort, string endpoint, CancellationToken ct)
+        {
             string profile = File.ReadAllText(ProfileFile);
-            if (!string.IsNullOrWhiteSpace(cfg.WarpEndpoint))
-            {
-                profile = Regex.Replace(
-                    profile,
-                    @"^\s*Endpoint\s*=.*$",
-                    "Endpoint = " + cfg.WarpEndpoint.Trim(),
-                    RegexOptions.Multiline
-                );
-                logger.Log($"WARP: endpoint override {cfg.WarpEndpoint.Trim()}");
-            }
+            string effective = endpoint ?? DefaultEndpoint(profile);
+            // Test hook: endpoints listed here behave as if this network blocked them.
+            string blocked = Environment.GetEnvironmentVariable("DISCORDPROXIFIER_WARP_BLOCK");
+            if (!string.IsNullOrEmpty(blocked) && effective != null && blocked.Split(',').Any(x => x.Trim().Equals(effective, StringComparison.OrdinalIgnoreCase)))
+                endpoint = "192.0.2.1:" + effective.Substring(effective.LastIndexOf(':') + 1);
+            if (endpoint != null)
+                profile = Regex.Replace(profile, @"^\s*Endpoint\s*=.*$", "Endpoint = " + endpoint, RegexOptions.Multiline);
             File.WriteAllText(ActiveProfileFile, profile);
 
             File.WriteAllText(
@@ -699,13 +710,83 @@ namespace DiscordUnblocker
                 $"WGConfig = {ActiveProfileFile.Replace('\\', '/')}\r\n\r\n[Socks5]\r\nBindAddress = 127.0.0.1:{socksPort}\r\n"
             );
 
-            Progress = L.T("progress.warp.connect");
+            if (Progress.Length == 0 || !Progress.Contains("·"))
+                Progress = L.T("progress.warp.connect");
             ct.ThrowIfCancellationRequested();
+            HandshakeSeen = false;
             process = Launch(Path.Combine(dataDir, "wireproxy.exe"), "-c wireproxy.conf", WarpDir);
             // wireproxy listens immediately even if WireGuard can't reach Cloudflare;
             // the manager's end-to-end probe decides whether WARP actually works.
             if (!await WaitForPortAsync(socksPort, TimeSpan.FromSeconds(10), ct))
                 throw new ProxyFailure("DP-303", null, "wireproxy did not start listening");
+        }
+
+        static string DefaultEndpoint(string profile)
+        {
+            Match m = Regex.Match(profile, @"^\s*Endpoint\s*=\s*(\S+)", RegexOptions.Multiline);
+            return m.Success ? m.Groups[1].Value : null;
+        }
+
+        // Cloudflare serves WARP on other address blocks and UDP ports too; some networks only
+        // block the default one. Ordered so the likeliest work first; kept short because each
+        // try restarts wireproxy (a few seconds).
+        public static readonly string[] ScanCandidates = BuildCandidates();
+        bool scanning;
+
+        static string[] BuildCandidates()
+        {
+            var list = new List<string>();
+            string[] ips = { "162.159.192.1", "162.159.195.1", "188.114.98.1" };
+            foreach (int port in new[] { 2408, 500, 1701, 4500 })
+                foreach (string ip in ips)
+                    list.Add(ip + ":" + port);
+            foreach (int port in new[] { 854, 878, 2371, 7559, 8854 })
+                list.Add("162.159.193.10:" + port);
+            return list.ToArray();
+        }
+
+        // Tries the candidates in turn and stops at the first one that completes a real WireGuard
+        // handshake (wireproxy logs it). Leaves wireproxy running on that endpoint; null if none.
+        public async Task<string> ScanAsync(int socksPort, CancellationToken ct)
+        {
+            string[] candidates = ScanCandidates;
+            scanning = true;
+            try
+            {
+                for (int i = 0; i < candidates.Length; i++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    string ep = candidates[i];
+                    Progress = L.F("progress.warp.scan", i + 1, candidates.Length);
+                    Stop();
+                    await LaunchWithEndpointAsync(socksPort, ep, ct);
+                    // WireGuard only handshakes when there's traffic: open one tunnel through it.
+                    var kick = new TcpClient();
+                    Sockets.NoInherit(kick.Client);
+                    Task<NetworkStream> c = Sockets.Socks5ConnectAsync(kick, socksPort, "1.1.1.1", 443);
+                    var sw = Stopwatch.StartNew();
+                    while (!HandshakeSeen && sw.Elapsed < TimeSpan.FromSeconds(4))
+                        await Task.Delay(150, ct);
+                    try
+                    {
+                        kick.Close();
+                    }
+                    catch { }
+                    _ = c.ContinueWith(t => { var ex = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted); // observe the failed kick
+                    if (HandshakeSeen)
+                    {
+                        logger.Log($"WARP scan: {ep} answers (try {i + 1} of {candidates.Length})");
+                        return ep;
+                    }
+                    logger.Log($"WARP scan: {ep} no handshake");
+                }
+                Stop();
+                return null;
+            }
+            finally
+            {
+                scanning = false;
+            }
         }
     }
 
@@ -786,6 +867,9 @@ namespace DiscordUnblocker
 
         // Raised (on the caller's context) when WARP failed and Tor was used instead.
         public event Action FellBackToTor;
+
+        // Raised when the WARP scan found a working endpoint (the address).
+        public event Action<string> WarpEndpointFound;
 
         public string Progress
         {
@@ -1062,6 +1146,33 @@ namespace DiscordUnblocker
                     {
                         await Task.Delay(5000, ct);
                         r = await probe();
+                    }
+                }
+                else if (!r.Ok && warp != null && !warp.HandshakeSeen && cfg.WarpAutoScan && string.IsNullOrWhiteSpace(cfg.WarpEndpoint))
+                {
+                    // No WireGuard handshake at all: this network probably blocks the endpoint.
+                    // Look for another address/port Cloudflare serves WARP on.
+                    logger.Log("WARP: no handshake, scanning for a working endpoint", LogType.WARNING);
+                    string found = await warp.ScanAsync(socksPort, ct);
+                    if (found != null)
+                    {
+                        warp.Progress = L.T("progress.testing");
+                        r = await probe();
+                        if (r.Ok && cfg.WarpAutoEndpoint != found)
+                        {
+                            cfg.WarpAutoEndpoint = found;
+                            cfg.Save();
+                            WarpEndpointFound?.Invoke(found);
+                        }
+                    }
+                    else
+                    {
+                        logger.Log("WARP scan: no endpoint answered", LogType.WARNING);
+                        if (cfg.WarpAutoEndpoint != null)
+                        {
+                            cfg.WarpAutoEndpoint = null; // stale: start from Cloudflare's default next time
+                            cfg.Save();
+                        }
                     }
                 }
                 else if (!r.Ok)

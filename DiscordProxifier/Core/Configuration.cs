@@ -36,6 +36,10 @@ namespace DiscordUnblocker
         public bool WarpTosAccepted { get; set; }
         public bool WarpFallbackToTor { get; set; } = true;
         public string WarpEndpoint { get; set; }
+        // Without an own endpoint: if WARP gets no handshake, scan Cloudflare's other addresses/ports.
+        public bool WarpAutoScan { get; set; } = true;
+        // The endpoint the scan found (used until it stops working); null = the profile's default.
+        public string WarpAutoEndpoint { get; set; }
 
         // Tor mode: bridge lines from bridges.torproject.org, one per line.
         public string TorBridges { get; set; }
@@ -94,6 +98,7 @@ namespace DiscordUnblocker
             return MainProxyPort != o.MainProxyPort
                 || GostPort != o.GostPort
                 || (WarpEndpoint ?? "") != (o.WarpEndpoint ?? "")
+                || (WarpAutoEndpoint ?? "") != (o.WarpAutoEndpoint ?? "")
                 || (TorBridges ?? "") != (o.TorBridges ?? "");
         }
     }

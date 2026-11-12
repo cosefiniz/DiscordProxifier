@@ -51,7 +51,7 @@ namespace DiscordUnblocker
         readonly ToggleSwitch notifySound;
         readonly TextLine hGeneral, hWarp, hTor, hAdvanced, lLanguage, lEndpoint, hintEndpoint, lBridges, hintBridges, lHttp, lSocks, portError, endpointError, footer;
         readonly SegmentSwitch language;
-        readonly ToggleSwitch startup, launchAfter, shortcuts, fallback, torAuto;
+        readonly ToggleSwitch startup, launchAfter, shortcuts, fallback, torAuto, warpScan;
         readonly ThemedTextBox endpoint, bridges, httpPort, socksPort;
         readonly FlatButton done, openFolder, makeShortcut;
         readonly TextLine hUpdates, lTor, sTor, lApp, sApp, hTrouble, sTrouble;
@@ -127,6 +127,7 @@ namespace DiscordUnblocker
 
             hWarp = Header();
             fallback = Toggle(cfg.WarpFallbackToTor, v => cfg.WarpFallbackToTor = v);
+            warpScan = Toggle(cfg.WarpAutoScan, v => cfg.WarpAutoScan = v);
             lEndpoint = Muted();
             endpoint = new ThemedTextBox(false) { Height = Theme.S(32) };
             endpoint.Box.Text = cfg.WarpEndpoint ?? "";
@@ -322,6 +323,7 @@ namespace DiscordUnblocker
             shortcuts.Text = L.T("settings.shortcuts");
             hWarp.Text = L.T("settings.warp");
             fallback.Text = L.T("settings.fallback");
+            warpScan.Text = L.T("settings.warp.scan");
             lEndpoint.Text = L.T("settings.endpoint");
             hintEndpoint.Text = L.T("settings.endpoint.hint");
             hTor.Text = L.T("settings.tor");
@@ -421,6 +423,8 @@ namespace DiscordUnblocker
             place(hWarp, Theme.S(24));
             y += Theme.S(6);
             place(fallback, Theme.S(26));
+            y += Theme.S(6);
+            place(warpScan, Theme.S(26));
             y += Theme.S(10);
             place(lEndpoint, Theme.S(22));
             place(endpoint, Theme.S(32));

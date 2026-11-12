@@ -129,6 +129,7 @@ namespace DiscordUnblocker
             Mode = ProxyModes.Parse(cfg.Mode);
             Proxy = new ProxyManager(logger, AppSetup.DataDir);
             Proxy.FellBackToTor += () => Post(() => Notify(NoteKind.Warning, L.T("toast.fallback"), null, NoteGroup.Connection));
+            Proxy.WarpEndpointFound += ep => Post(() => Notify(NoteKind.Success, L.T("toast.warp.found"), ep, NoteGroup.Connection));
             Discord = new DiscordClients(logger, AppSetup.DataDir);
             Updater = new Updater(logger, AppSetup.DataDir);
         }
