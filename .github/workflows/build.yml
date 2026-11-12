@@ -1,0 +1,53 @@
+# Builds Discord Proxifier from source: the app (MSBuild, .NET Framework 4.7.2) and its own
+# version.dll (MSVC, x86 + x64), tests the DLL, and packages the release zip. The artifacts
+# (zip, bare exe, DLLs, SHA256SUMS) can be attached to a GitHub release as they are, so every
+# published binary is traceable to a commit.
+name: Build
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Restore packages
+        run: msbuild DiscordProxifier.sln -t:restore -p:RestorePackagesConfig=true
+
+      - name: Build version.dll (x64, x86) into dist
+        shell: pwsh
+        run: ./native/version-proxy/build.ps1 -Dist
+
+      - name: Test version.dll
+        shell: pwsh
+        run: |
+          ./native/version-proxy/test/run-tests.ps1 -Arch x64 | Tee-Object -Variable r64
+          ./native/version-proxy/test/run-tests.ps1 -Arch x86 | Tee-Object -Variable r86
+          if (($r64 + $r86) -match '^FAIL') { throw 'version.dll tests failed' }
+
+      - name: Build the app and the release zip
+        shell: pwsh
+        run: ./tools/build-package.ps1
+
+      - name: Checksums
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem out/*.zip, out/DiscordProxifier.exe, dist/x64/version.dll, dist/x86/version.dll
+          $files | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_ -Algorithm SHA256).Hash.ToLower(), $_.Name } | Set-Content out/SHA256SUMS.txt
+          Get-Content out/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DiscordProxifier-${{ github.ref_name }}
+          path: |
+            out/*.zip
+            out/DiscordProxifier.exe
+            out/SHA256SUMS.txt
+            dist/x64/version.dll
+            dist/x86/version.dll

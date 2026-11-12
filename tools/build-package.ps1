@@ -3,7 +3,9 @@
 # Personal files (Config.json, Data/Warp) are never included. Upload the zip to a GitHub Release.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-$msbuild = 'C:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\MSBuild.exe'
+# Any Visual Studio 2022 / Build Tools edition (locally Community, on GitHub Actions Enterprise).
+$msbuild = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
+if (-not $msbuild) { throw 'MSBuild not found' }
 
 & $msbuild (Join-Path $root 'DiscordProxifier.sln') -t:restore -p:RestorePackagesConfig=true -v:minimal -nologo
 & $msbuild (Join-Path $root 'DiscordProxifier.sln') -p:Configuration=Release -v:minimal -nologo

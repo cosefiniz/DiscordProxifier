@@ -256,6 +256,8 @@ namespace DiscordUnblocker
                 ManifestFile f = m.Get(key);
                 if (f == null && key == "bridges.json")
                     continue; // not published by older manifests
+                if (f != null && key.EndsWith("version.dll") && DllNewer(InstalledDllVersion, f.Version))
+                    continue; // a newer version.dll than the published one (a local build): keep it
                 string path = System.IO.Path.Combine(dataDir, key.Replace('/', '\\'));
                 if (key == "Tor.zip")
                 {
@@ -290,12 +292,29 @@ namespace DiscordUnblocker
 
         string DllVerFile => Path.Combine(dataDir, "DllVer");
 
+        // version.dll versions: "dp-x.y.z" is our own DLL (v4+), "vX.Y.Z" the one from
+        // aiqinxuancai/discord-proxy used before; ours always ranks higher. Only a newer one is installed.
+        public static bool DllNewer(string candidate, string installed)
+        {
+            Tuple<int, Version> a = DllRank(candidate), b = DllRank(installed);
+            return a.Item1 != b.Item1 ? a.Item1 > b.Item1 : a.Item2 > b.Item2;
+        }
+
+        static Tuple<int, Version> DllRank(string v)
+        {
+            v = (v ?? "").Trim();
+            int family = v.StartsWith("dp-", StringComparison.OrdinalIgnoreCase) ? 2 : v.StartsWith("v", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+            string num = family == 2 ? v.Substring(3) : family == 1 ? v.Substring(1) : v;
+            Version parsed;
+            return Tuple.Create(family, Version.TryParse(num, out parsed) ? parsed : new Version(0, 0));
+        }
+
         public string InstalledDllVersion => File.Exists(DllVerFile) ? File.ReadAllText(DllVerFile).Trim() : "";
 
         public async Task<bool> UpdateDllAsync(Manifest m)
         {
             ManifestFile x64 = m.Get("x64/version.dll"), x86 = m.Get("x86/version.dll");
-            if (x64 == null || x86 == null || x64.Version == InstalledDllVersion)
+            if (x64 == null || x86 == null || !DllNewer(x64.Version, InstalledDllVersion))
                 return false;
             string tmp = Path.Combine(dataDir, "dll-update");
             bool ok = await DownloadVerifiedAsync(x64, Path.Combine(tmp, "x64", "version.dll"))
