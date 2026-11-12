@@ -2,7 +2,7 @@
 
 Makes the Discord desktop app work where Discord is blocked, using one of three routes: **Direct**, **Cloudflare WARP** or **Tor**. Voice, video and streaming keep going direct.
 
-Based on [s0rp/DiscordProxifier](https://github.com/s0rp/DiscordProxifier), which uses the proxy method from [aiqinxuancai/discord-proxy](https://github.com/aiqinxuancai/discord-proxy).
+Based on [s0rp/DiscordProxifier](https://github.com/s0rp/DiscordProxifier). Since v4 the `version.dll` that lets Discord's updater use the proxy is our own, built from source in this repo (`native/version-proxy`, with [Microsoft Detours](https://github.com/microsoft/Detours)); earlier versions used the one from [aiqinxuancai/discord-proxy](https://github.com/aiqinxuancai/discord-proxy).
 
 ## Use
 
@@ -16,6 +16,8 @@ Based on [s0rp/DiscordProxifier](https://github.com/s0rp/DiscordProxifier), whic
 | **Tor** | The Tor network | slower; works almost everywhere |
 
 With **Pick the fastest working route** on (default), the app tries Direct, then WARP, then Tor, and remembers what worked. It reconnects by itself after sleep, a network change or a dropped connection, and on Tor it asks for a new exit when Discord refuses the current one. Language: English or Türkçe in Settings.
+
+**When a route is blocked (v4).** If Tor can't connect, the app tries Tor's own built-in bridges (obfs4, snowflake, meek) and remembers the one that works. If WARP gets no answer, it scans Cloudflare's other WARP addresses and ports and keeps the one that works. Both can be turned off in **Settings → Connection**.
 
 **Look (v3).** The app uses the **Liquid Glass** style: translucent glass panes over a softly moving background. In **Settings → Appearance** you can pick the background tone (**Light**, **Mixed** or **Dark**, changes right away) or switch back to the **Classic** look of 2.x (the app restarts). Nothing extra needs to be installed. The background only moves while you use the window, so the app costs no CPU when idle or in the tray. With Windows' transparency effects off, the glass becomes solid.
 
@@ -32,11 +34,13 @@ With **Pick the fastest working route** on (default), the app tries Direct, then
 
 **Çalışan en hızlı yolu otomatik seç** açıkken (varsayılan) uygulama önce Doğrudan'ı, sonra WARP'ı, sonra Tor'u dener ve çalışanı hatırlar. Uykudan uyanınca, ağ değişince ya da bağlantı koptuğunda kendiliğinden yeniden bağlanır; Tor'da Discord çıkış noktasını reddederse yenisini ister. Dil Ayarlar'dan Türkçe yapılabilir.
 
+**Bir yol engelliyse (v4).** Tor bağlanamazsa uygulama Tor'un kendi yerleşik köprülerini (obfs4, snowflake, meek) dener ve çalışanı hatırlar. WARP yanıt vermezse Cloudflare'in diğer WARP adres ve portlarını tarar, çalışanı saklar. İkisi de **Ayarlar → Bağlantı**'dan kapatılabilir.
+
 **Görünüm (v3).** Uygulama **Liquid Glass** stilini kullanır: yavaşça hareket eden bir arka plan üzerinde yarı saydam cam paneller. **Ayarlar → Görünüm**'den arka plan tonunu seçebilirsiniz (**Açık**, **Karışık** veya **Koyu**; hemen değişir) ya da 2.x'teki **Klasik** görünüme dönebilirsiniz (uygulama yeniden başlar). Ek bir şey kurmanız gerekmez. Arka plan yalnızca pencereyi kullanırken hareket eder; uygulama boştayken ya da tepsideyken işlemci harcamaz. Windows'ta saydamlık efektleri kapalıysa cam düz renge döner.
 
 ## If Windows Security or your antivirus blocks it
 
-**Why it happens.** To make Discord's built-in updater use the proxy, the app places a small `version.dll` into Discord's folder, and Discord loads it at startup (DLL hijacking with [Microsoft Detours](https://github.com/microsoft/Detours) hooks, from [aiqinxuancai/discord-proxy](https://github.com/aiqinxuancai/discord-proxy)). Malware uses the same technique, so antivirus software may flag or quarantine `DiscordProxifier.exe`, the files in `Data\`, or `version.dll` inside Discord's folder. The exe is also unsigned, so SmartScreen may warn on first launch.
+**Why it happens.** To make Discord's built-in updater use the proxy, the app places a small `version.dll` into Discord's folder, and Discord loads it at startup (DLL hijacking with [Microsoft Detours](https://github.com/microsoft/Detours) hooks; since v4 our own, built from the source in `native/version-proxy`). Malware uses the same technique, so antivirus software may flag or quarantine `DiscordProxifier.exe`, the files in `Data\`, or `version.dll` inside Discord's folder. The exe is also unsigned, so SmartScreen may warn on first launch.
 
 **Symptoms:** the exe or files in `Data\` disappear after extracting, Windows Security reports a threat, the app shows `DP-103` / `DP-502`, or Discord hangs on "Starting" again.
 
@@ -61,7 +65,7 @@ Don't turn your antivirus off. Excluding just this folder is enough. Remove the 
 
 ## Windows Güvenliği veya antivirüs engellerse
 
-**Neden oluyor?** Uygulama, Discord'un kendi güncelleyicisinin de proxy'yi kullanabilmesi için Discord klasörüne küçük bir `version.dll` koyuyor; Discord açılırken bu dosyayı yüklüyor. Bu yöntem [aiqinxuancai/discord-proxy](https://github.com/aiqinxuancai/discord-proxy) projesinden geliyor; teknik adı DLL hijacking'dir ve [Microsoft Detours](https://github.com/microsoft/Detours) kancaları kullanır. Zararlı yazılımlar da aynı tekniği kullandığı için antivirüsler şunları işaretleyebilir ya da karantinaya alabilir:
+**Neden oluyor?** Uygulama, Discord'un kendi güncelleyicisinin de proxy'yi kullanabilmesi için Discord klasörüne küçük bir `version.dll` koyuyor; Discord açılırken bu dosyayı yüklüyor. v4'ten itibaren bu DLL bizim, bu repodaki kaynaktan (`native/version-proxy`) derleniyor; teknik adı DLL hijacking'dir ve [Microsoft Detours](https://github.com/microsoft/Detours) kancaları kullanır. Zararlı yazılımlar da aynı tekniği kullandığı için antivirüsler şunları işaretleyebilir ya da karantinaya alabilir:
 - `DiscordProxifier.exe`,
 - `Data\` klasöründeki dosyalar,
 - Discord klasöründeki `version.dll`.
@@ -104,8 +108,9 @@ Maintainer scripts (PowerShell, in `tools/`):
 | Script | Does |
 |---|---|
 | `update-tor.ps1` | Latest Tor Expert Bundle from dist.torproject.org, hash-checked, repacked into `dist/Tor.zip` |
-| `update-versiondll.ps1` | Latest version.dll from aiqinxuancai/discord-proxy into `dist/x64`, `dist/x86` |
-| `update-manifest.ps1` | Rebuilds `dist/manifest.json` (run by the two scripts above) |
+| `update-bridges.ps1` | Tor's built-in bridges (Tor Project's Moat API) into `dist/bridges.json` |
+| `update-manifest.ps1` | Rebuilds `dist/manifest.json` (run after changing anything in `dist/`) |
+| `../native/version-proxy/build.ps1 -Dist` | Builds our version.dll (x86 + x64) into `dist/` and sets `dist/DllVer`; `test/run-tests.ps1` tests it |
 | `build-package.ps1` | Builds the exe and the release zip into `out/` |
 
 After an update script: commit and push. New app version:
@@ -116,4 +121,4 @@ After an update script: commit and push. New app version:
 
 ## Build
 
-Visual Studio 2022 or its MSBuild, .NET Framework 4.7.2. `dotnet build` does not work (COM reference).
+Visual Studio 2022 or its MSBuild, .NET Framework 4.7.2. `dotnet build` does not work (COM reference). The version.dll needs the MSVC C++ tools (`native/version-proxy/build.ps1`). The GitHub Actions workflow (`.github/workflows/build.yml`) builds both from source, tests the DLL and packages the release with SHA256 checksums.
