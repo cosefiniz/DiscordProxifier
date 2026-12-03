@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -197,7 +198,48 @@ namespace DiscordUnblocker
             return LogType.NORMAL;
         }
 
+        // Retire(): this object is finished for good. A process it was about to start is never
+        // started (Launch and Guarded check under the same lock), and one already running stops.
+        // The Direct route's helper needs this: a helper Tor shares Data\Tor with the Tor route,
+        // and Stop() can run while the helper is still preparing its launch on another thread.
+        readonly object launchLock = new object();
+        bool retired;
+
+        // Under the lock, so a second caller (e.g. the route's Stop() while the helper search
+        // retires the same object) returns only after the process is gone.
+        public void Retire()
+        {
+            lock (launchLock)
+            {
+                retired = true;
+                Stop();
+            }
+        }
+
+        // Runs f (e.g. writing a config file the next launch reads) unless Retire() ran.
+        protected T Guarded<T>(Func<T> f)
+        {
+            lock (launchLock)
+            {
+                if (retired)
+                    throw new OperationCanceledException();
+                return f();
+            }
+        }
+
         protected Process Launch(string exe, string args, string workDir)
+        {
+            lock (launchLock)
+            {
+                if (retired)
+                    throw new OperationCanceledException();
+                // Assigned under the lock so a Retire() right after this sees it and stops it.
+                process = LaunchUnguarded(exe, args, workDir);
+                return process;
+            }
+        }
+
+        Process LaunchUnguarded(string exe, string args, string workDir)
         {
             if (!File.Exists(exe))
                 throw new ProxyFailure("DP-103", Path.GetFileName(exe), $"{Name}: {exe} not found");
@@ -236,28 +278,33 @@ namespace DiscordUnblocker
             return p;
         }
 
+        // Under the launch lock: a Retire() that comes in while this kills the process (e.g.
+        // Tor between two bridge attempts) waits until the process is gone.
         public virtual void Stop()
         {
-            Process p = process;
-            process = null;
-            if (p == null)
-                return;
-            try
+            lock (launchLock)
             {
-                if (!p.HasExited)
+                Process p = process;
+                process = null;
+                if (p == null)
+                    return;
+                try
                 {
-                    p.Kill();
-                    p.WaitForExit(3000);
+                    if (!p.HasExited)
+                    {
+                        p.Kill();
+                        p.WaitForExit(3000);
+                    }
+                    logger.Log($"{Name} stopped");
                 }
-                logger.Log($"{Name} stopped");
-            }
-            catch (Exception ex)
-            {
-                logger.Log($"Error stopping {Name}: {ex.Message}", LogType.ERROR);
-            }
-            finally
-            {
-                p.Dispose();
+                catch (Exception ex)
+                {
+                    logger.Log($"Error stopping {Name}: {ex.Message}", LogType.ERROR);
+                }
+                finally
+                {
+                    p.Dispose();
+                }
             }
         }
 
@@ -510,14 +557,40 @@ namespace DiscordUnblocker
             public TimeSpan Total, Stall;
         }
 
+        // Only for the Direct route's helper, after the user's own bridges failed there: ignore
+        // them and try only Tor's built-in bridges. Never Tor without bridges: someone who set
+        // bridges may be hiding Tor use from the provider. Nothing is remembered in the config.
+        public bool BuiltinBridgesOnly { get; set; }
+
+        // Started as the Direct route's helper (a background route for Discord's updater) rather
+        // than as the Tor route itself: a stalled attempt may give way to the next helper sooner.
+        public bool IsHelper { get; set; }
+
+        // True when the settings hold at least one usable bridge line of the user's own.
+        public static bool HasOwnBridges(Configuration cfg)
+        {
+            return cfg != null && ParseBridges(cfg.TorBridges).Any(l => CleanBridgeLine(l) != null);
+        }
+
+        // No bootstrap progress for this long ends an attempt with the user's own bridges early
+        // (it used to wait the whole 240 s). On the Tor route they are the only thing to try, so
+        // it is patient: obfs4-like and vanilla 90 s, snowflake / meek / webtunnel / conjure
+        // (slower to start) 120 s. As the Direct route's helper, where another helper follows,
+        // the same values as the built-in kinds: 45 s and 70 s.
+        static TimeSpan OwnBridgeStall(string[] lines, bool helper)
+        {
+            bool slow = lines.Any(l => Regex.IsMatch(l, @"^(snowflake|meek|meek_lite|webtunnel|conjure)\b", RegexOptions.IgnoreCase));
+            return TimeSpan.FromSeconds(helper ? (slow ? 70 : 45) : (slow ? 120 : 90));
+        }
+
         // Without bridges first; if Tor is blocked (stuck or exits), the built-in bridges in turn.
         // The kind that worked is remembered and tried first next time. The user's own bridges,
-        // when set, are used alone (as before).
+        // when set, are used alone (as before), with a stall timeout (OwnBridgeStall).
         public override async Task StartAsync(int socksPort, Configuration cfg, CancellationToken ct)
         {
             var plan = new List<Attempt>();
-            string[] own = SafeBridgeLines(ParseBridges(cfg.TorBridges), "your bridge list");
-            Dictionary<string, string[]> builtin = own.Length == 0 && cfg.TorAutoBridges ? LoadBuiltinBridges(dataDir) : new Dictionary<string, string[]>();
+            string[] own = BuiltinBridgesOnly ? new string[0] : SafeBridgeLines(ParseBridges(cfg.TorBridges), "your bridge list");
+            Dictionary<string, string[]> builtin = own.Length == 0 && (cfg.TorAutoBridges || BuiltinBridgesOnly) ? LoadBuiltinBridges(dataDir) : new Dictionary<string, string[]>();
             foreach (string kind in builtin.Keys.ToList())
             {
                 builtin[kind] = SafeBridgeLines(builtin[kind], "the built-in " + kind + " bridges");
@@ -525,12 +598,17 @@ namespace DiscordUnblocker
                     builtin.Remove(kind);
             }
             if (own.Length > 0)
-                plan.Add(new Attempt { Kind = "custom", Bridges = own, Total = TimeSpan.FromSeconds(240), Stall = TimeSpan.Zero });
+                plan.Add(new Attempt { Kind = "custom", Bridges = own, Total = TimeSpan.FromSeconds(240), Stall = OwnBridgeStall(own, IsHelper) });
             else if (builtin.Count == 0)
+            {
+                if (BuiltinBridgesOnly)
+                    throw new ProxyFailure("DP-203", null, "Tor: no built-in bridges available");
                 plan.Add(new Attempt { Total = TimeSpan.FromSeconds(120), Stall = TimeSpan.Zero });
+            }
             else
             {
-                plan.Add(new Attempt { Total = TimeSpan.FromSeconds(90), Stall = TimeSpan.FromSeconds(35) });
+                if (!BuiltinBridgesOnly)
+                    plan.Add(new Attempt { Total = TimeSpan.FromSeconds(90), Stall = TimeSpan.FromSeconds(35) });
                 foreach (string kind in BuiltinKinds.Where(builtin.ContainsKey))
                 {
                     bool slow = kind != "obfs4"; // snowflake/meek take longer to start
@@ -567,7 +645,7 @@ namespace DiscordUnblocker
                 try
                 {
                     await RunAttemptAsync(a, socksPort, cfg, ct);
-                    if (a.Kind != "custom" && cfg.TorAutoBridge != a.Kind && plan.Count > 1)
+                    if (a.Kind != "custom" && cfg.TorAutoBridge != a.Kind && plan.Count > 1 && !BuiltinBridgesOnly)
                     {
                         cfg.TorAutoBridge = a.Kind;
                         cfg.Save();
@@ -580,7 +658,12 @@ namespace DiscordUnblocker
                 {
                     last = f;
                     if (plan.Count == 1)
+                    {
+                        // The user's own bridges were all there was to try: the card says so.
+                        if (a.Kind == "custom" && f.Code == "DP-201")
+                            throw new ProxyFailure(f.Code, f.Arg, f.Message) { Variant = ".own" };
                         throw;
+                    }
                     string next = i < plan.Count - 1 ? "trying " + (plan[i + 1].Kind ?? "without bridges") : "no more bridges to try";
                     logger.Log($"Tor: {(a.Kind == null ? "without bridges" : a.Kind + " bridges")} didn't work ({f.Message}); {next}", LogType.WARNING);
                     base.Stop();
@@ -622,14 +705,18 @@ namespace DiscordUnblocker
                 }
                 logger.Log(bridgeKind == null ? $"Tor: using {bridges.Length} bridge(s)" : $"Tor: trying the built-in {bridgeKind} bridges ({bridges.Length})");
             }
-            File.WriteAllText(Path.Combine(torDir, "torrc"), torrc.ToString());
-
             var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             bootstrapped = done;
             Percent = 0;
             Progress = bridgeKind == null ? L.F("progress.tor", 0) : L.F("progress.tor.bridge", bridgeKind, 0);
             ct.ThrowIfCancellationRequested();
-            process = Launch(Path.Combine(torDir, "tor.exe"), "-f torrc", torDir);
+            // torrc and Data\Tor are shared with any other TorBackend (the Tor route and the Direct
+            // route's helper): once this one is retired it must not rewrite torrc or start tor.
+            process = Guarded(() =>
+            {
+                File.WriteAllText(Path.Combine(torDir, "torrc"), torrc.ToString());
+                return Launch(Path.Combine(torDir, "tor.exe"), "-f torrc", torDir);
+            });
             process.Exited += (s, e) => done.TrySetResult(false);
 
             // Bridges (especially snowflake) can take minutes to bootstrap; a stalled attempt
@@ -652,7 +739,7 @@ namespace DiscordUnblocker
                     if (DateTime.Now - started > a.Total)
                         throw new ProxyFailure("DP-201", null, $"Tor did not finish bootstrapping in {a.Total.TotalSeconds}s");
                     if (a.Stall > TimeSpan.Zero && DateTime.Now - lastMove > a.Stall)
-                        throw new ProxyFailure("DP-201", null, $"Tor stalled at {Percent}% for {a.Stall.TotalSeconds}s");
+                        throw new ProxyFailure("DP-201", null, $"Tor stalled at {Percent}% for {a.Stall.TotalSeconds}s ({(int)(DateTime.Now - started).TotalSeconds}s after start)");
                 }
                 if (!await done.Task)
                     throw new ProxyFailure("DP-202", null, "Tor exited during bootstrap");
@@ -776,18 +863,21 @@ namespace DiscordUnblocker
                 string value = endpoint;
                 profile = Regex.Replace(profile, @"^\s*Endpoint\s*=.*$", m => "Endpoint = " + value, RegexOptions.Multiline);
             }
-            File.WriteAllText(ActiveProfileFile, profile);
-
-            File.WriteAllText(
-                Path.Combine(WarpDir, "wireproxy.conf"),
-                $"WGConfig = {ActiveProfileFile.Replace('\\', '/')}\r\n\r\n[Socks5]\r\nBindAddress = 127.0.0.1:{socksPort}\r\n"
-            );
-
             if (Progress.Length == 0 || !Progress.Contains("·"))
                 Progress = L.T("progress.warp.connect");
             ct.ThrowIfCancellationRequested();
             HandshakeSeen = false;
-            process = Launch(Path.Combine(dataDir, "wireproxy.exe"), "-c wireproxy.conf", WarpDir);
+            // Data\Warp is shared with any other WarpBackend (the WARP route and the Direct
+            // route's helper): once this one is retired it must not rewrite the files or launch.
+            process = Guarded(() =>
+            {
+                File.WriteAllText(ActiveProfileFile, profile);
+                File.WriteAllText(
+                    Path.Combine(WarpDir, "wireproxy.conf"),
+                    $"WGConfig = {ActiveProfileFile.Replace('\\', '/')}\r\n\r\n[Socks5]\r\nBindAddress = 127.0.0.1:{socksPort}\r\n"
+                );
+                return Launch(Path.Combine(dataDir, "wireproxy.exe"), "-c wireproxy.conf", WarpDir);
+            });
             // wireproxy listens immediately even if WireGuard can't reach Cloudflare;
             // the manager's end-to-end probe decides whether WARP actually works.
             if (!await WaitForPortAsync(socksPort, TimeSpan.FromSeconds(10), ct))
@@ -974,6 +1064,37 @@ namespace DiscordUnblocker
 
         // Raised when the WARP scan found a working endpoint (the address).
         public event Action<string> WarpEndpointFound;
+
+        // Raised (on a background thread) when the Direct route's helper for TLS 1.2 traffic
+        // (Discord's updater) changed state: found, broken, working again.
+        public event Action HelperChanged;
+
+        // The running Direct route (its helper state), null on other routes or when stopped.
+        public DirectBackend Direct => IsRunning ? backend as DirectBackend : null;
+
+        // Watchdog: a cheap re-check of the Direct helper (force: after resume / network change).
+        public Task CheckHelperAsync(bool force)
+        {
+            DirectBackend d = Direct;
+            return d != null ? d.CheckHelperAsync(force) : Task.CompletedTask;
+        }
+
+        // DP-603 "Try again": look for a working helper now; the Direct route itself stays up.
+        public bool RetryHelper()
+        {
+            DirectBackend d = Direct;
+            return d != null && d.RetryHelperNow();
+        }
+
+        // Discord's updater manifest: what updater.node asks for first. Fetched with HttpClient,
+        // which is TLS 1.2 here like updater.node on Windows 10, so on the Direct route it goes
+        // through the helper; any HTTP answer below 500 (except 403/429) means the path works.
+        public const string UpdaterUrl = "https://updates.discord.com/distributions/app/manifests/latest?channel=stable&platform=win&arch=x64";
+
+        public static bool Reachable(ProbeResult r)
+        {
+            return r != null && r.Status > 0 && r.Status != 403 && r.Status != 429 && r.Status < 500;
+        }
 
         public string Progress
         {
@@ -1212,7 +1333,11 @@ namespace DiscordUnblocker
                         triedLog.Add($"{ProxyModes.LogName(m)} {f.Code}");
                     }
                 }
-                throw new ProxyFailure("DP-700", string.Join(", ", tried), "No route works: " + string.Join(", ", triedLog));
+                // With the user's own Tor bridges, "bridges usually help" isn't the advice: theirs failed.
+                throw new ProxyFailure("DP-700", string.Join(", ", tried), "No route works: " + string.Join(", ", triedLog))
+                {
+                    Variant = TorBackend.HasOwnBridges(cfg) ? ".own" : null
+                };
             }
             try
             {
@@ -1232,6 +1357,9 @@ namespace DiscordUnblocker
         {
             backend?.Stop();
             backend = Create(mode, logger, dataDir);
+            var direct = backend as DirectBackend;
+            if (direct != null)
+                direct.HelperChanged += () => HelperChanged?.Invoke();
             try
             {
                 await backend.StartAsync(socksPort, cfg, ct);
@@ -1321,7 +1449,7 @@ namespace DiscordUnblocker
         {
             logger.Log($"{f.Code}: {f.Message}", LogType.ERROR);
             StopAllInternal();
-            LastError = AppError.For(f.Code, f.Arg);
+            LastError = AppError.For(f.Code, f.Arg, f.Variant);
         }
 
         public void ClearError()
@@ -1359,7 +1487,32 @@ namespace DiscordUnblocker
             StopAllInternal();
         }
 
+        // Hosts the app itself is requesting right now with HttpClient (TLS 1.2 on Windows 10)
+        // through the local proxy, with a count. The Direct route uses it to tell its own checks
+        // from a real TLS 1.2 client such as Discord's updater (DirectBackend.Tls12ClientSeen).
+        static readonly ConcurrentDictionary<string, int> ownRequests = new ConcurrentDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        public static bool IsOwnRequest(string host)
+        {
+            int n;
+            return host != null && ownRequests.TryGetValue(host, out n) && n > 0;
+        }
+
         public static async Task<ProbeResult> ProbeAsync(int httpPort, string url, TimeSpan timeout, CancellationToken ct)
+        {
+            string host = new Uri(url).Host;
+            ownRequests.AddOrUpdate(host, 1, (k, n) => n + 1);
+            try
+            {
+                return await ProbeCoreAsync(httpPort, url, timeout, ct);
+            }
+            finally
+            {
+                ownRequests.AddOrUpdate(host, 0, (k, n) => Math.Max(0, n - 1));
+            }
+        }
+
+        static async Task<ProbeResult> ProbeCoreAsync(int httpPort, string url, TimeSpan timeout, CancellationToken ct)
         {
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
             var handler = new HttpClientHandler
@@ -1402,7 +1555,8 @@ namespace DiscordUnblocker
                         Ok = false,
                         Status = status,
                         Ms = sw.ElapsedMilliseconds,
-                        Detail = $"{url} -> failed after {sw.ElapsedMilliseconds} ms: {inner.Message}"
+                        // HttpClient's timeout is a TaskCanceledException with a localized message; logs stay English.
+                        Detail = $"{url} -> failed after {sw.ElapsedMilliseconds} ms: {(inner is TaskCanceledException ? "timeout" : inner.Message)}"
                     };
                 }
             }
@@ -1422,7 +1576,7 @@ namespace DiscordUnblocker
             };
             bool direct = backend is DirectBackend;
             if (direct)
-                targets = targets.Concat(new[] { new[] { "Updater", "https://updates.discord.com/distributions/app/manifests/latest?channel=stable&platform=win&arch=x64" } }).ToArray();
+                targets = targets.Concat(new[] { new[] { "Updater", UpdaterUrl } }).ToArray();
             foreach (string[] t in targets)
             {
                 bool viaTls12 = t[0] == "Updater";
@@ -1431,7 +1585,7 @@ namespace DiscordUnblocker
                     : await ProbeAsync(httpPort, t[1], TimeSpan.FromSeconds(20), CancellationToken.None);
                 // Any HTTP answer proves the path works; unsigned media URLs return 401/404 by design.
                 // 403 (blocked exit), 429 (rate limited) and 5xx point at a real problem.
-                bool reachable = r.Status > 0 && r.Status != 403 && r.Status != 429 && r.Status < 500;
+                bool reachable = Reachable(r);
                 logger.Log(
                     "Test: " + r.Detail + (reachable && !r.Ok ? " (reachable)" : ""),
                     reachable ? LogType.NORMAL : LogType.ERROR

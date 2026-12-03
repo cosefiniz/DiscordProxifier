@@ -35,6 +35,7 @@ namespace DiscordUnblocker
         public bool ButtonPrimary;
         public string RouteHint;
         public string ModeName;
+        public bool Warning;      // connected, but something only partly works (amber light; DP-603)
     }
 
     // What a window must provide to show the app. The classic WinForms window and the
@@ -139,6 +140,7 @@ namespace DiscordUnblocker
             Proxy = new ProxyManager(logger, AppSetup.DataDir);
             Proxy.FellBackToTor += () => Post(() => Notify(NoteKind.Warning, L.T("toast.fallback"), null, NoteGroup.Connection));
             Proxy.WarpEndpointFound += ep => Post(() => Notify(NoteKind.Success, L.T("toast.warp.found"), ep, NoteGroup.Connection));
+            Proxy.HelperChanged += () => Post(OnHelperChanged);
             Discord = new DiscordClients(logger, AppSetup.DataDir);
             Updater = new Updater(logger, AppSetup.DataDir);
         }
@@ -219,6 +221,7 @@ namespace DiscordUnblocker
                 _ = WatchdogAsync();
             if (!updateChecking && DateTime.Now >= nextUpdateCheck)
                 _ = PeriodicUpdateCheck();
+            SyncHelperWarning();
             ShowPendingUpdate();
             notifier?.Tick();
         }
@@ -390,9 +393,12 @@ namespace DiscordUnblocker
         // Shows the update card for the pending version, but never over an error card: it waits
         // until that card is gone (Tick calls this every time). A card the user closed stays closed;
         // one hidden for another reason (reconnect, an error) comes back.
+        // A warning card (DP-603) makes room: the connection works, and the warning comes back when
+        // the update card is closed (SyncHelperWarning); the amber status line stays meanwhile.
         void ShowPendingUpdate()
         {
-            if (pendingUpdate == null || updateDismissedFor == pendingUpdate.Version || view.Card != null || exiting)
+            AppError card = view.Card;
+            if (pendingUpdate == null || updateDismissedFor == pendingUpdate.Version || (card != null && !card.IsWarning) || exiting)
                 return;
             bool balloon = updateBalloonFor != pendingUpdate.Version;
             updateBalloonFor = pendingUpdate.Version;
@@ -893,6 +899,8 @@ namespace DiscordUnblocker
                 if (r == null || r.Ok)
                 {
                     healthFails = 0;
+                    // Direct: also the helper for Discord's updater (cheap; a search runs in the background).
+                    await Proxy.CheckHelperAsync(triggered);
                     await TryUpgradeToDirect();
                     return;
                 }
@@ -957,6 +965,125 @@ namespace DiscordUnblocker
             await Connect(reasonKey);
         }
 
+        // ---------------- Direct: the route for Discord's updater (DP-603) ----------------
+
+        bool helperWarned;         // this episode of "no helper works" was announced
+        bool helperCardDismissed;  // the user closed the DP-603 card in this episode
+        DateTime helperNotedAt = DateTime.MinValue;
+
+        // The Direct route is up, but no helper carries TLS 1.2 (Discord's updater), and one is
+        // needed: Windows 10, or a real TLS 1.2 client was seen (DirectBackend.HelperNeeded).
+        bool HelperBroken
+        {
+            get
+            {
+                DirectBackend d = Proxy.Direct;
+                return d != null && d.HelperStatus == DirectBackend.HelperState.Broken && Proxy.DeadPart == null && d.HelperNeededNow;
+            }
+        }
+
+        // "Works again" is announced only after the helper kept working this long, so a helper
+        // that comes and goes doesn't send a note each time.
+        static readonly TimeSpan HelperSettle = TimeSpan.FromMinutes(3);
+
+        // The DP-603 card for the current situation: the text says what was tried; "Use WARP"
+        // only when WARP wasn't one of the helpers tried (it needs its terms accepted first).
+        AppError HelperWarning()
+        {
+            DirectBackend d = Proxy.Direct;
+            string variant = d != null && d.HelperOwnBridges ? (d.HelperBuiltinTried ? ".own" : ".ownonly") : null;
+            var actions = new List<ErrorAction> { ErrorAction.AddBridges };
+            if (d == null || !d.HelperTriedWarp)
+                actions.Add(ErrorAction.UseWarp);
+            actions.Add(ErrorAction.RetryHelper);
+            return new AppError("DP-603", null, actions.ToArray()) { IsWarning = true, Variant = variant };
+        }
+
+        // A helper search ended (raised on a background thread, posted here). The search can end
+        // before the route counts as up, so the announcing is done by SyncHelperWarning, which
+        // also runs every tick.
+        void OnHelperChanged()
+        {
+            if (exiting)
+                return;
+            SyncHelperWarning();
+            view.RefreshStatus();
+        }
+
+        void EndHelperEpisode()
+        {
+            helperWarned = false;
+            helperCardDismissed = false;
+        }
+
+        // Shows the card (never over an error card or the update card: SyncHelperWarning brings
+        // it back once those are gone) and, when asked, the note for when the window isn't in front.
+        void ShowHelperWarning(bool note)
+        {
+            AppError e = HelperWarning();
+            AppError card = view.Card;
+            if (card == null || card.Code == e.Code)
+                view.ShowCard(e);
+            view.RefreshStatus();
+            if (!note || (view.IsShownToUser && view.IsInFront))
+                return;
+            var n = new Note { Kind = NoteKind.Warning, Group = NoteGroup.Problem, Title = e.Code + " · " + e.Title, Sub = e.Description };
+            n.Actions.Add(new NoteAction { Label = ActionLabel(ErrorAction.RetryHelper), Primary = true, Run = () => RunAction(ErrorAction.RetryHelper) });
+            n.Actions.Add(new NoteAction { Label = L.T("note.open"), Run = () => { ShowFromTray(); return Task.CompletedTask; } });
+            Post(n);
+        }
+
+        // Every tick: the card follows the state (shown again after a reconnect hid it, gone
+        // when the helper works or the route changed). The episode ends when the route stops
+        // being Direct; a reconnect (helper still starting) doesn't end it.
+        void SyncHelperWarning()
+        {
+            if (exiting)
+                return;
+            bool broken = HelperBroken;
+            AppError card = view.Card;
+            bool showing = card != null && card.Code == "DP-603";
+            DirectBackend d = Proxy.Direct;
+            if (!broken)
+            {
+                if (showing)
+                {
+                    view.HideCard(false);
+                    view.RefreshStatus(); // the amber line goes with the card
+                }
+                if (helperWarned && d != null && d.HelperStatus == DirectBackend.HelperState.Working && !d.HelperBusy
+                    && DateTime.Now - d.HelperWorkingSince >= HelperSettle)
+                {
+                    // Works again after a warning, and kept working: say so once (replaces the
+                    // warning note). The 30-minute hold on warning notes stays: a helper that
+                    // fails again soon gets its card back, not another note.
+                    Notify(NoteKind.Success, L.T("toast.helper.ok"), L.F("toast.helper.ok.sub", DirectBackend.HelperDisplayName(d.HelperKind)), NoteGroup.Problem);
+                    EndHelperEpisode();
+                }
+                else if (helperWarned && d == null && !Proxy.IsStarting)
+                    EndHelperEpisode(); // the route isn't Direct any more
+                return;
+            }
+            if (!helperWarned)
+            {
+                // A new episode: the card, and a note when the window isn't in front (at most
+                // every 30 minutes while it lasts across reconnects).
+                helperWarned = true;
+                helperCardDismissed = false;
+                bool note = DateTime.Now - helperNotedAt > TimeSpan.FromMinutes(30);
+                if (note)
+                    helperNotedAt = DateTime.Now;
+                ShowHelperWarning(note);
+                return;
+            }
+            // Back in view once the slot is free (after a reconnect, or after the update card).
+            if (!showing && !helperCardDismissed && card == null)
+            {
+                view.ShowCard(HelperWarning());
+                view.RefreshStatus();
+            }
+        }
+
         // ---------------- status ----------------
 
         // Previews (--glass-preview) show a fixed state without connecting.
@@ -977,7 +1104,7 @@ namespace DiscordUnblocker
                     return StatusOverride;
                 var s = new StatusInfo { ModeName = ProxyModes.Display(Mode) };
                 AppError card = view?.Card;
-                AppError err = card != null && !card.IsInfo ? card : null;
+                AppError err = card != null && !card.IsInfo && !card.IsWarning ? card : null;
                 if (Proxy.IsStarting)
                 {
                     s.Kind = StatusKind.Connecting;
@@ -1000,6 +1127,11 @@ namespace DiscordUnblocker
                         s.Kind = StatusKind.Connected;
                         s.Title = L.T("status.connected");
                         s.Sub = L.F("status.sub.connected", Proxy.LastLatencyMs, s.ModeName);
+                        if (HelperBroken)
+                        {
+                            s.Warning = true;
+                            s.Sub = L.T("status.sub.helper");
+                        }
                     }
                     s.ButtonText = L.T("btn.disconnect");
                 }
@@ -1027,9 +1159,18 @@ namespace DiscordUnblocker
 
         public string ActionLabel(ErrorAction a)
         {
-            return a == ErrorAction.SwitchMode
-                ? L.F("action.SwitchMode", ProxyModes.Display(ProxyModes.Next(Mode)))
-                : L.T("action." + a);
+            switch (a)
+            {
+                case ErrorAction.SwitchMode:
+                    return L.F("action.SwitchMode", ProxyModes.Display(ProxyModes.Next(Mode)));
+                case ErrorAction.UseWarp:
+                    return L.F("action.SwitchMode", ProxyModes.Display(ProxyMode.Warp));
+                case ErrorAction.AddBridges:
+                    // With bridges already set, the fix is replacing them.
+                    return L.T(TorBackend.HasOwnBridges(Config) ? "action.EditBridges" : "action.AddBridges");
+                default:
+                    return L.T("action." + a);
+            }
         }
 
         void RefreshTray()
@@ -1068,7 +1209,7 @@ namespace DiscordUnblocker
                 return;
             var n = new Note
             {
-                Kind = e.IsInfo ? NoteKind.Info : NoteKind.Error,
+                Kind = e.IsInfo ? NoteKind.Info : e.IsWarning ? NoteKind.Warning : NoteKind.Error,
                 Group = e.Code == "UPDATE" ? NoteGroup.Update : NoteGroup.Problem,
                 Title = e.IsInfo ? e.Title : e.Code + " · " + e.Title,
                 Sub = e.Description,
@@ -1092,7 +1233,8 @@ namespace DiscordUnblocker
         static bool OpensWindow(ErrorAction a)
         {
             return a == ErrorAction.OpenSettings || a == ErrorAction.AddBridges || a == ErrorAction.ChangeEndpoint
-                || a == ErrorAction.BrowseDiscord || a == ErrorAction.Repair || a == ErrorAction.OpenLogs;
+                || a == ErrorAction.BrowseDiscord || a == ErrorAction.Repair || a == ErrorAction.OpenLogs
+                || a == ErrorAction.UseWarp; // may ask for Cloudflare's terms
         }
 
         // Settings → Notifications → Try.
@@ -1109,6 +1251,9 @@ namespace DiscordUnblocker
         {
             if (e != null && e.Code == "UPDATE")
                 updateDismissedFor = e.Arg;
+            if (e != null && e.Code == "DP-603")
+                helperCardDismissed = true; // until it works again, or Launch is pressed
+
             Proxy.ClearError();
             view.RefreshStatus();
         }
@@ -1345,6 +1490,12 @@ namespace DiscordUnblocker
                     view.HideCard(true);
                     await OpenRepair();
                     break;
+                case ErrorAction.RetryHelper:
+                    Notify(NoteKind.Info, L.T(Proxy.RetryHelper() ? "toast.helper.retry" : "toast.helper.busy"), null);
+                    break;
+                case ErrorAction.UseWarp:
+                    await ModeChosen(ProxyMode.Warp);
+                    break;
                 case ErrorAction.RetryDll:
                     Manifest m = await Updater.FetchManifestAsync();
                     if (m != null)
@@ -1385,6 +1536,23 @@ namespace DiscordUnblocker
                 return;
             }
             int st = bad.Result.Status;
+            if (bad.Name == "Updater" && items.Count(i => !i.Reachable) == 1 && Proxy.Direct != null)
+            {
+                // Only the updater's route (the Direct helper) failed: chat works.
+                DirectBackend d = Proxy.Direct;
+                if (d.HelperStatus == DirectBackend.HelperState.Starting || d.HelperBusy)
+                {
+                    Notify(NoteKind.Info, L.T("toast.helper.pending"), detail);
+                    return;
+                }
+                helperCardDismissed = false;
+                Notify(NoteKind.Warning, L.T("toast.test.fail"), detail);
+                if (d.HelperStatus == DirectBackend.HelperState.Broken)
+                    SyncHelperWarning();
+                else
+                    _ = Proxy.CheckHelperAsync(true); // it worked a moment ago: check it again now
+                return;
+            }
             if (Proxy.ActiveMode == ProxyMode.Tor && (st == 403 || st == 429) && await Proxy.NewCircuitAsync())
             {
                 Notify(NoteKind.Info, L.T("toast.newcircuit"), L.T("toast.newcircuit.sub"));
@@ -1500,7 +1668,20 @@ namespace DiscordUnblocker
                 ShowError(AppError.For("DP-503", error));
                 return;
             }
-            Notify(NoteKind.Success, L.T(restarted ? "toast.discord.restarted" : "toast.discord.started"), L.T("toast.discord.sub"));
+            if (HelperBroken)
+            {
+                // Not blocked: chat works. But the updater may hang, so the warning must be in view.
+                Logger.Log("Discord launched while no route works for its updater (DP-603)", LogType.WARNING);
+                helperCardDismissed = false;
+                SyncHelperWarning();
+                Notify(NoteKind.Warning, L.T("toast.discord.helper"), L.T("toast.discord.helper.sub"), NoteGroup.Problem);
+            }
+            else
+            {
+                if (Proxy.Direct != null && (Proxy.Direct.HelperStatus == DirectBackend.HelperState.Starting || Proxy.Direct.HelperBusy))
+                    Logger.Log("Discord launched while the route for its updater is still being checked");
+                Notify(NoteKind.Success, L.T(restarted ? "toast.discord.restarted" : "toast.discord.started"), L.T("toast.discord.sub"));
+            }
             await Task.Delay(4000);
             PollClient();
         }

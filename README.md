@@ -149,11 +149,13 @@ Maintainer scripts (PowerShell, in `tools/`):
 
 | Script | Does |
 |---|---|
-| `update-tor.ps1` | Latest Tor Expert Bundle from dist.torproject.org, hash-checked, repacked into `dist/Tor.zip` |
+| `update-tor.ps1` | Latest Tor Expert Bundle from dist.torproject.org, checked against Tor's GPG-signed checksum list (key pinned in `tools/tor-browser-signing-key.asc`), repacked into `dist/Tor.zip`; also writes the GPL/LGPL source archive `out/tor-bundle-sources-<version>.zip`. `-VerifyOnly` leaves `dist/` alone, `-RefreshKey` updates the key file |
 | `update-bridges.ps1` | Tor's built-in bridges (Tor Project's Moat API) into `dist/bridges.json` |
 | `update-manifest.ps1` | Rebuilds `dist/manifest.json` (run after changing anything in `dist/`) |
 | `../native/version-proxy/build.ps1 -Dist` | Builds our version.dll (x86 + x64) into `dist/` and sets `dist/DllVer`; `test/run-tests.ps1` tests it |
 | `build-package.ps1` | Builds the exe and the release zip into `out/` |
+
+`update-tor.ps1` needs `gpg` and `git`; the `gpg` that comes with Git for Windows is enough. When Tor changes, attach `out/tor-bundle-sources-<version>.zip` to the GitHub release that ships the new `Tor.zip` (no new app release: the current latest one) before pushing `dist/`, and update the Tor sections of THIRD-PARTY-NOTICES.txt; the zip is the source offer for lyrebird/conjure-client.
 
 After an update script: commit and push. New app version:
 

@@ -52,6 +52,11 @@ namespace DiscordUnblocker
         // The built-in bridge kind that worked last ("obfs4", "snowflake", "meek"); null = none needed.
         public string TorAutoBridge { get; set; }
 
+        // Direct route: the helper that last carried Discord's updater (TLS 1.2) traffic, tried
+        // first next time: "warp", "tor" or "tor-builtin"; null = none worked yet (any other
+        // value, e.g. "direct" from a test build, is ignored).
+        public string DirectHelper { get; set; }
+
         static string FilePath => Path.Combine(AppContext.BaseDirectory, "Config.json");
 
         public static Configuration Load()
@@ -79,16 +84,26 @@ namespace DiscordUnblocker
             if (c.Notifications != "important" && c.Notifications != "off")
                 c.Notifications = "all";
             c.CustomClientRoots = c.CustomClientRoots ?? new string[0];
+            if (c.DirectHelper != "warp" && c.DirectHelper != "tor" && c.DirectHelper != "tor-builtin")
+                c.DirectHelper = null; // e.g. "direct" from a test build: no such helper any more
             return c;
         }
 
+        // Saves come from the UI thread and from background work (Tor's remembered bridge kind,
+        // the WARP endpoint scan, the Direct helper): one at a time, so two writers never collide
+        // on the file and the last write holds the latest values.
+        static readonly object saveLock = new object();
+
         public void Save()
         {
-            try
+            lock (saveLock)
             {
-                File.WriteAllText(FilePath, JsonConvert.SerializeObject(this, Formatting.Indented));
+                try
+                {
+                    File.WriteAllText(FilePath, JsonConvert.SerializeObject(this, Formatting.Indented));
+                }
+                catch { }
             }
-            catch { }
         }
 
         public Configuration Clone()

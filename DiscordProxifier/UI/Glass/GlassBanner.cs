@@ -317,7 +317,7 @@ namespace DiscordUnblocker.Glass
             SetWindowLong(h, -20, GetWindowLong(h, -20) | 0x08000000 | 0x00000080); // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
         }
 
-        // --glass-preview GlassBanner <tone> <lang> <update|error|connected|reconnected> out.png
+        // --glass-preview GlassBanner <tone> <lang> <update|error|connected|reconnected|helper|helper-ok|launch-helper> out.png
         public static Window CreatePreview(AppController app, string state)
         {
             var n = new Note { Kind = NoteKind.Success, Group = NoteGroup.Connection, Title = L.F("toast.connected", "Direct"), Sub = L.F("status.sub.connected", 142, "Direct") };
@@ -334,6 +334,17 @@ namespace DiscordUnblocker.Glass
                 n.Actions.Add(new NoteAction { Label = L.T("action.Retry"), Primary = true });
                 n.Actions.Add(new NoteAction { Label = L.T("note.open") });
             }
+            else if (state == "helper")
+            {
+                AppError e = AppError.For("DP-603", null, ".own");
+                n = new Note { Kind = NoteKind.Warning, Group = NoteGroup.Problem, Title = e.Code + " · " + e.Title, Sub = e.Description };
+                n.Actions.Add(new NoteAction { Label = L.T("action.RetryHelper"), Primary = true });
+                n.Actions.Add(new NoteAction { Label = L.T("note.open") });
+            }
+            else if (state == "helper-ok")
+                n = new Note { Kind = NoteKind.Success, Group = NoteGroup.Problem, Title = L.T("toast.helper.ok"), Sub = L.F("toast.helper.ok.sub", "Tor") };
+            else if (state == "launch-helper")
+                n = new Note { Kind = NoteKind.Warning, Group = NoteGroup.Problem, Title = L.T("toast.discord.helper"), Sub = L.T("toast.discord.helper.sub") };
             else if (state == "reconnected")
                 n = new Note { Kind = NoteKind.Info, Group = NoteGroup.Connection, Title = L.F("note.reconnected.n", 3, "Direct"), Sub = L.T("reason.network") };
             return new GlassBanner(n);

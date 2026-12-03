@@ -38,33 +38,137 @@ namespace DiscordUnblocker
         // clear text and the filter cuts the reply when it sees a Discord name in it. Discord's
         // own traffic (Chromium) is TLS 1.3, but its updater (updater.node, Windows SChannel on
         // Windows 10) is TLS 1.2 and would hang on "Checking for updates". Those connections go
-        // through a helper route (WARP if set up, otherwise Tor) started in the background.
-        ProxyBackend helper;
-        int helperPort;
-        TaskCompletionSource<bool> helperReady;
+        // through a helper route (WARP or Tor), whose search starts in the background as soon as
+        // the route starts; a helper is used only after a real TLS 1.2 request to the updater
+        // went through it (see RunHelperAsync). The route counts as up without waiting for it;
+        // TLS 1.2 clients that arrive meanwhile are held until a helper is verified or none works.
+        public enum HelperState
+        {
+            Starting,  // looking for a helper (first search after connecting)
+            Working,   // a helper carries TLS 1.2 traffic; the updater request succeeded
+            Broken     // no helper works: Discord's updater may hang (DP-603 when HelperNeededNow)
+        }
+
+        readonly object sync = new object();
+        ProxyBackend helper;     // the verified helper carrying TLS 1.2 traffic (null: none right now)
+        ProxyBackend trial;      // a started helper being verified: only the app's own check uses it
+        ProxyBackend candidate;  // a helper being started
+        // Helpers taken out of their slot and being stopped on another thread: Stop() waits for
+        // them too (Retire), so no helper tor.exe outlives the route.
+        readonly List<ProxyBackend> retiring = new List<ProxyBackend>();
+        int helperPort, httpPort;
+        TaskCompletionSource<bool> helperReady; // completes when a verified helper takes traffic (false: none)
+        Configuration cfg;
+        CancellationToken token;
+        volatile bool stopped;
+        int helperRunning;        // 1 while RunHelperAsync runs (single flight)
+        DateTime nextCheck = DateTime.MaxValue, nextRetry = DateTime.MaxValue;
+        TimeSpan retryDelay = TimeSpan.Zero;
+        int checkFails;
+
+        // A TLS 1.2 client waits this long at most for a helper that is still being found.
+        static readonly TimeSpan HelperWait = TimeSpan.FromSeconds(180);
+
+        // Set once in this app session when a TLS 1.2 ClientHello arrived that wasn't one of the
+        // app's own checks (ProxyManager.IsOwnRequest): Discord's updater, or another program
+        // that needs the helper. Static, so it outlives reconnects and route switches.
+        static volatile bool tls12Seen;
+        public static bool Tls12ClientSeen => tls12Seen;
+
+        // Windows' build number from the registry (0 when unknown).
+        static readonly Lazy<int> windowsBuild = new Lazy<int>(Diagnostics.WindowsBuild);
+        public static int WindowsBuild => windowsBuild.Value;
+
+        // Is the helper needed (so its failure is worth a warning)? On Windows 10 (build below
+        // 22000, or unknown) SChannel offers only TLS 1.2, so Discord's updater needs it.
+        // Elsewhere only once a real TLS 1.2 client showed up. The helper is searched for either way.
+        public static bool HelperNeeded(int windowsBuild, bool tls12ClientSeen)
+        {
+            return windowsBuild < 22000 || tls12ClientSeen;
+        }
+
+        public bool HelperNeededNow => HelperNeeded(WindowsBuild, Tls12ClientSeen);
+
+        // English, for the log and the report.
+        public static string HelperNeedText()
+        {
+            string build = WindowsBuild > 0 ? WindowsBuild.ToString() : "unknown";
+            if (WindowsBuild < 22000)
+                return $"needed (Windows build {build}: its TLS client offers only TLS 1.2)";
+            if (Tls12ClientSeen)
+                return $"needed (a TLS 1.2 client was seen; Windows build {build})";
+            return $"not needed so far (Windows build {build}, no TLS 1.2 client seen)";
+        }
+
+        public HelperState HelperStatus { get; private set; } = HelperState.Starting;
+        public string HelperKind { get; private set; }       // the working kind: "warp", "tor", "tor-builtin"; null while searching or when none works
+        public DateTime HelperWorkingSince { get; private set; } // when the working helper was found
+        public string HelperResult { get; private set; }     // the last updater check (English)
+        public DateTime HelperCheckedAt { get; private set; }
+        public string HelperTried { get; private set; }      // English: the kinds that failed in the last search, and why
+        public bool HelperTriedWarp { get; private set; }    // WARP was among the kinds tried
+        public bool HelperOwnBridges { get; private set; }   // the user's own Tor bridges were among them
+        public bool HelperBuiltinTried { get; private set; } // ... and Tor's built-in bridges as their fallback
+        public bool HelperBusy => helperRunning == 1;
+
+        // Raised on a background thread when the search ended (a helper works, or none does),
+        // and when a first TLS 1.2 client shows up while none works.
+        public event Action HelperChanged;
 
         // Set when name resolution over DoH failed for the probe host (DP-602 vs DP-601).
         public bool DnsFailed { get; private set; }
 
-        public string HelperName => helper?.Name;
+        public string HelperName => HelperKind == null ? null : HelperLogName(HelperKind, cfg);
 
         public override bool IsAlive => listener != null;
+
+        // The helper's name in the logs (English).
+        public static string HelperLogName(string kind, Configuration cfg)
+        {
+            switch (kind)
+            {
+                case "warp":
+                    return "WARP";
+                case "tor-builtin":
+                    return "Tor (built-in bridges)";
+                default:
+                    return TorBackend.HasOwnBridges(cfg) ? "Tor (your bridges)" : "Tor";
+            }
+        }
+
+        // The helper's name in the UI language, for notes.
+        public static string HelperDisplayName(string kind)
+        {
+            switch (kind)
+            {
+                case "warp":
+                    return "WARP";
+                case "tor-builtin":
+                    return L.T("helper.tor.builtin");
+                default:
+                    return "Tor";
+            }
+        }
 
         public override Task StartAsync(int socksPort, Configuration cfg, CancellationToken ct)
         {
             EnsurePortFree(socksPort);
             Progress = L.T("progress.direct");
+            this.cfg = cfg;
             cts = new CancellationTokenSource();
             listener = new TcpListener(IPAddress.Loopback, socksPort);
             listener.Start(256);
             NoInherit(listener.Server);
             logger.Log($"Direct: listening on 127.0.0.1:{socksPort} (DoH + TLS record split)");
-            CancellationToken token = cts.Token;
-            Task.Run(() => AcceptLoop(token));
+            token = cts.Token;
+            CancellationToken t = token;
+            Task.Run(() => AcceptLoop(t));
 
+            // The helper search starts right away, alongside the route's own probe.
             helperReady = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            helperPort = FreePortNear(socksPort, int.Parse(cfg.GostPort));
-            Task.Run(() => StartHelperAsync(cfg, token));
+            httpPort = int.Parse(cfg.GostPort);
+            helperPort = FreePortNear(socksPort, httpPort);
+            Task.Run(() => RunHelperAsync());
             return Task.FromResult(true);
         }
 
@@ -90,62 +194,368 @@ namespace DiscordUnblocker
             return socksPort + 41;
         }
 
-        async Task StartHelperAsync(Configuration cfg, CancellationToken ct)
+        void Raise()
         {
-            var order = new List<Func<ProxyBackend>>();
-            if (cfg.WarpTosAccepted && WarpBackend.HasAccount(dataDir))
-                order.Add(() => new WarpBackend(logger, dataDir));
-            order.Add(() => new TorBackend(logger, dataDir));
+            if (!stopped)
+                HelperChanged?.Invoke();
+        }
 
-            foreach (Func<ProxyBackend> make in order)
+        // Kinds in the order they are tried. WARP only when its terms were accepted and the
+        // account already exists (never a dialog from here). "tor" is Tor as configured: the
+        // user's own bridges alone, or without bridges and then the built-in ones. With own
+        // bridges, "tor-builtin" follows (if built-in bridges are allowed): only Discord's
+        // updater uses it, and never Tor without bridges. The kind that worked last time goes
+        // first; a remembered kind that isn't in the list (e.g. an old "direct") is ignored.
+        List<string> HelperKinds()
+        {
+            var kinds = new List<string>();
+            if (cfg.WarpTosAccepted && WarpBackend.HasAccount(dataDir))
+                kinds.Add("warp");
+            kinds.Add("tor");
+            if (TorBackend.HasOwnBridges(cfg) && cfg.TorAutoBridges)
+                kinds.Add("tor-builtin");
+            string remembered = cfg.DirectHelper;
+            if (remembered != null && kinds.Remove(remembered))
+                kinds.Insert(0, remembered);
+            return kinds;
+        }
+
+        // Finds a helper for TLS 1.2 traffic: each kind is started (Tor: until bootstrapped,
+        // with its own stall and total timeouts), then judged by a real TLS 1.2 request to
+        // Discord's updater through the local proxy. One search at a time.
+        async Task RunHelperAsync()
+        {
+            if (Interlocked.Exchange(ref helperRunning, 1) == 1)
+                return;
+            CancellationToken ct = token;
+            var failed = new List<string>();
+            bool triedWarp = false, triedOwn = false, triedBuiltin = false, found = false, raise = false;
+            try
             {
-                if (ct.IsCancellationRequested)
-                    break;
-                ProxyBackend b = make();
+                Unpublish(); // a search replaces the current helper (it failed, or the user asked)
+                HelperKind = null; // nothing carries TLS 1.2 traffic until the search finds a helper
+                List<string> kinds = HelperKinds();
+                logger.Log("Direct: looking for a helper route for TLS 1.2 clients (Discord's updater): " + string.Join(", ", kinds.Select(k => HelperLogName(k, cfg))));
+                foreach (string kind in kinds)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    triedWarp |= kind == "warp";
+                    triedOwn |= kind == "tor" && TorBackend.HasOwnBridges(cfg);
+                    triedBuiltin |= kind == "tor-builtin";
+                    string why = await TryHelperAsync(kind, ct);
+                    if (stopped || ct.IsCancellationRequested)
+                        throw new OperationCanceledException(); // stopped meanwhile: not the helper's fault
+                    if (why == null)
+                    {
+                        HelperTried = string.Join("; ", failed);
+                        HelperTriedWarp = triedWarp;
+                        HelperOwnBridges = triedOwn;
+                        HelperBuiltinTried = triedBuiltin;
+                        HelperKind = kind;
+                        HelperWorkingSince = DateTime.Now;
+                        HelperStatus = HelperState.Working;
+                        retryDelay = TimeSpan.Zero;
+                        nextRetry = DateTime.MaxValue;
+                        nextCheck = DateTime.Now.AddMinutes(5);
+                        checkFails = 0;
+                        logger.Log($"Direct: TLS 1.2 connections (Discord's updater) go through {HelperLogName(kind, cfg)} on port {helperPort} [{HelperResult}]");
+                        if (kind == "tor-builtin" && triedOwn)
+                            logger.Log("Direct: your own Tor bridges didn't work, so Discord's updater uses Tor's built-in bridges instead (only this helper; the Tor route still uses only your bridges)", LogType.WARNING);
+                        Remember(kind);
+                        found = true;
+                        break;
+                    }
+                    failed.Add(HelperLogName(kind, cfg) + ": " + why);
+                    logger.Log($"Direct: helper {HelperLogName(kind, cfg)} didn't work ({why})", LogType.WARNING);
+                    Unpublish();
+                }
+                ct.ThrowIfCancellationRequested();
+                if (!found)
+                    MarkBroken(failed, triedWarp, triedOwn, triedBuiltin);
+                raise = true;
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                // Never leave the state at Starting (or a stale Working): clients stop waiting,
+                // the retry is armed and the UI hears about it.
+                logger.Log("Direct: helper search failed: " + ex.Message, LogType.ERROR);
+                if (!stopped)
+                {
+                    failed.Add("search failed: " + ex.Message);
+                    try
+                    {
+                        Unpublish();
+                    }
+                    catch { }
+                    MarkBroken(failed, triedWarp, triedOwn, triedBuiltin);
+                    raise = true;
+                }
+            }
+            finally
+            {
+                Interlocked.Exchange(ref helperRunning, 0);
+            }
+            if (raise)
+                Raise();
+        }
+
+        // No helper works: waiting TLS 1.2 clients are let go, and a new search is scheduled
+        // with a growing pause (2, 4, 8, 16, then every 20 minutes).
+        void MarkBroken(List<string> failed, bool triedWarp, bool triedOwn, bool triedBuiltin)
+        {
+            lock (sync)
+                helperReady.TrySetResult(false);
+            HelperKind = null;
+            HelperTried = string.Join("; ", failed);
+            HelperTriedWarp = triedWarp;
+            HelperOwnBridges = triedOwn;
+            HelperBuiltinTried = triedBuiltin;
+            HelperStatus = HelperState.Broken;
+            retryDelay = retryDelay == TimeSpan.Zero ? TimeSpan.FromMinutes(2) : TimeSpan.FromTicks(Math.Min(retryDelay.Ticks * 2, TimeSpan.FromMinutes(20).Ticks));
+            nextRetry = DateTime.Now + retryDelay;
+            if (HelperNeededNow)
+                logger.Log($"Direct: no helper route works; Discord's updater may stay on \"Checking for updates\" (DP-603). Trying again in {retryDelay.TotalMinutes:0} min", LogType.ERROR);
+            else
+                logger.Log($"Direct: no helper route works; {HelperNeedText()}, so no warning. Trying again in {retryDelay.TotalMinutes:0} min", LogType.WARNING);
+        }
+
+        // The kind is tried first next time. Config.Save is serialized (Configuration.Save) and
+        // never throws; the guard keeps a surprise from ending the search as failed.
+        void Remember(string kind)
+        {
+            if (cfg.DirectHelper == kind)
+                return;
+            try
+            {
+                cfg.DirectHelper = kind;
+                cfg.Save();
+            }
+            catch (Exception ex)
+            {
+                logger.Log("Direct: could not save the helper kind: " + ex.Message, LogType.WARNING);
+            }
+        }
+
+        // Starts one kind and checks it. Null when it works (it is then the helper), otherwise
+        // a short English reason.
+        async Task<string> TryHelperAsync(string kind, CancellationToken ct)
+        {
+#if DEBUG
+            // Test hook (Debug builds only): helper kinds listed here act as broken, e.g.
+            // DISCORDPROXIFIER_HELPER_BLOCK=warp,tor,tor-builtin.
+            string blocked = Environment.GetEnvironmentVariable("DISCORDPROXIFIER_HELPER_BLOCK");
+            if (!string.IsNullOrEmpty(blocked) && blocked.Split(',').Any(x => x.Trim().Equals(kind, StringComparison.OrdinalIgnoreCase)))
+            {
+                logger.Log($"Direct: test mode, helper {kind} acts as broken", LogType.WARNING);
+                return "test: blocked";
+            }
+#endif
+            ProxyBackend b = kind == "warp"
+                ? (ProxyBackend)new WarpBackend(logger, dataDir)
+                : new TorBackend(logger, dataDir) { BuiltinBridgesOnly = kind == "tor-builtin", IsHelper = true };
+            lock (sync)
+            {
+                if (stopped)
+                    throw new OperationCanceledException();
+                candidate = b;
+            }
+            try
+            {
+                await b.StartAsync(helperPort, cfg, ct);
+            }
+            catch (Exception ex)
+            {
+                lock (sync)
+                {
+                    if (candidate == b)
+                        candidate = null;
+                    retiring.Add(b);
+                }
+                Drop(b);
+                if (ex is OperationCanceledException || ct.IsCancellationRequested || stopped)
+                    throw new OperationCanceledException();
+                var f = ex as ProxyFailure;
+                return f != null ? f.Code + " " + f.Message : ex.Message;
+            }
+            lock (sync)
+            {
+                if (candidate == b)
+                    candidate = null;
+                if (!stopped && !ct.IsCancellationRequested)
+                {
+                    trial = b;
+                    b = null;
+                }
+                else
+                    retiring.Add(b);
+            }
+            if (b != null)
+            {
+                Drop(b); // Stop() ran while it was starting: it must not outlive the route
+                throw new OperationCanceledException();
+            }
+
+            // Tor's first circuits (or a WARP tunnel) can take a moment after "ready": a few tries.
+            // Only this check goes through the trial helper; other TLS 1.2 clients keep waiting.
+            ProxyBackend t = trial;
+            ProbeResult r = null;
+            for (int i = 0; i < 3; i++)
+            {
+                if (i > 0)
+                    await Task.Delay(3000, ct);
+                r = await CheckOnceAsync(TimeSpan.FromSeconds(20), ct);
+                if (ProxyManager.Reachable(r))
+                {
+                    lock (sync)
+                    {
+                        if (stopped || trial != t)
+                            throw new OperationCanceledException();
+                        helper = t;
+                        trial = null;
+                        helperReady.TrySetResult(true);
+                    }
+                    return null;
+                }
+                var tor = t as TorBackend;
+                if (tor != null && (r.Status == 403 || r.Status == 429))
+                    await tor.NewCircuitAsync(); // a refused exit; a new one usually works
+            }
+            return r.Detail;
+        }
+
+        // One TLS 1.2 request to Discord's updater through the local HTTP proxy, like updater.node.
+        async Task<ProbeResult> CheckOnceAsync(TimeSpan timeout, CancellationToken ct)
+        {
+            ProbeResult r = await ProxyManager.ProbeAsync(httpPort, ProxyManager.UpdaterUrl, timeout, ct);
+            HelperResult = r.Detail;
+            HelperCheckedAt = DateTime.Now;
+            return r;
+        }
+
+        // Takes the current helper out of service: stops it (and one being started or checked)
+        // and makes TLS 1.2 clients wait again.
+        void Unpublish()
+        {
+            ProxyBackend h, t, c;
+            lock (sync)
+            {
+                h = helper;
+                t = trial;
+                c = candidate;
+                helper = null;
+                trial = null;
+                candidate = null;
+                foreach (ProxyBackend b in new[] { h, t, c })
+                    if (b != null)
+                        retiring.Add(b);
+                if (helperReady.Task.IsCompleted && !stopped)
+                    helperReady = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+            Drop(h);
+            Drop(t);
+            Drop(c);
+        }
+
+        // Stops a helper that was moved to 'retiring' (under sync) and forgets it afterwards.
+        void Drop(ProxyBackend b)
+        {
+            if (b == null)
+                return;
+            try
+            {
+                b.Retire();
+            }
+            finally
+            {
+                lock (sync)
+                    retiring.Remove(b);
+            }
+        }
+
+        // Called by the watchdog (every minute; force after resume / network change). Cheap: a
+        // working helper gets one updater request every 5 minutes; a broken one is searched for
+        // again with a growing pause (MarkBroken).
+        public async Task CheckHelperAsync(bool force)
+        {
+            if (stopped || HelperBusy || HelperStatus == HelperState.Starting)
+                return;
+            if (HelperStatus == HelperState.Broken)
+            {
+                if (force || DateTime.Now >= nextRetry)
+                {
+                    logger.Log(force ? "Direct: network changed, looking for a helper route again" : "Direct: looking for a helper route again");
+                    var _ = Task.Run(() => RunHelperAsync());
+                }
+                return;
+            }
+            if (!force && DateTime.Now < nextCheck)
+                return;
+            nextCheck = DateTime.Now.AddMinutes(5);
+            ProxyBackend h = helper;
+            string name = HelperName;
+            if (h == null)
+                return; // being replaced right now
+            bool dead = !h.IsAlive;
+            bool newCircuit = false;
+            ProbeResult r = null;
+            if (!dead)
+            {
                 try
                 {
-                    await b.StartAsync(helperPort, cfg, ct);
-                    if (await HelperWorks(helperPort, ct))
-                    {
-                        helper = b;
-                        logger.Log($"Direct: TLS 1.2 connections (Discord updater) go through {b.Name} on port {helperPort}");
-                        helperReady.TrySetResult(true);
-                        return;
-                    }
-                    logger.Log($"Direct: helper {b.Name} started but can't reach Discord", LogType.WARNING);
-                }
-                catch (Exception ex) when (!(ex is OperationCanceledException))
-                {
-                    logger.Log($"Direct: helper {b.Name} failed: {ex.Message}", LogType.WARNING);
+                    r = await CheckOnceAsync(TimeSpan.FromSeconds(20), token);
                 }
                 catch (OperationCanceledException)
                 {
+                    return;
                 }
-                b.Stop();
+                if (ProxyManager.Reachable(r))
+                {
+                    checkFails = 0;
+                    return;
+                }
+                // A refused Tor exit (403/429): ask for a new one, but the check still counts as
+                // failed, so two such checks in a row start a new search.
+                var tor = h as TorBackend;
+                if (tor != null && (r.Status == 403 || r.Status == 429))
+                    newCircuit = await tor.NewCircuitAsync();
             }
-            if (!ct.IsCancellationRequested)
-                logger.Log("Direct: no helper route; Discord's updater may stay on \"Checking for updates\". Use WARP or Tor instead.", LogType.ERROR);
-            helperReady.TrySetResult(false);
+            if (stopped || HelperBusy || helper != h)
+                return;
+            if (dead || (force && !newCircuit) || ++checkFails >= 2)
+            {
+                checkFails = 0;
+                logger.Log($"Direct: helper {name} " + (dead ? "stopped" : "fails the updater check (" + r.Detail + ")") + "; looking for another", LogType.WARNING);
+                var _ = Task.Run(() => RunHelperAsync());
+            }
+            else
+            {
+                logger.Log($"Direct: helper {name} failed one updater check ({r.Detail})" + (newCircuit ? "; asked Tor for a new circuit" : ""), LogType.WARNING);
+                nextCheck = DateTime.Now.AddMinutes(1);
+            }
         }
 
-        // A helper is usable when a TLS 1.3 handshake with updates.discord.com completes through it.
-        static async Task<bool> HelperWorks(int port, CancellationToken ct)
+        // DP-603 "Try again": search now. False when a search is already running.
+        public bool RetryHelperNow()
         {
-            for (int attempt = 0; attempt < 6 && !ct.IsCancellationRequested; attempt++)
-            {
-                try
-                {
-                    using (var c = new TcpClient { NoDelay = true })
-                    {
-                        NetworkStream s = await SocksConnect(c, port, "updates.discord.com", 443);
-                        if (s != null && await TlsProbe.HandshakeAsync(s, "updates.discord.com", TimeSpan.FromSeconds(15), ct))
-                            return true;
-                    }
-                }
-                catch { }
-                await Task.Delay(3000, ct);
-            }
-            return false;
+            if (stopped || HelperBusy)
+                return false;
+            logger.Log("Direct: looking for a helper route again (asked by the user)");
+            var _ = Task.Run(() => RunHelperAsync());
+            return true;
+        }
+
+        // A TLS 1.2 ClientHello that isn't the app's own check: the helper is needed from now on.
+        void NoteTls12Client(string target, int port)
+        {
+            if (tls12Seen)
+                return;
+            tls12Seen = true;
+            logger.Log($"Direct: a TLS 1.2 client connected to {target}:{port} (Discord's updater, or another program that needs the helper route)");
+            if (HelperStatus == HelperState.Broken)
+                Raise(); // the warning now applies
         }
 
         // Opens a SOCKS5 CONNECT through a local SOCKS server; null if refused.
@@ -189,9 +599,22 @@ namespace DiscordUnblocker
                 cts.Cancel();
             }
             catch { }
-            helper?.Stop();
-            helper = null;
-            helperReady?.TrySetResult(false);
+            // The helper, one being checked and one still starting (a helper Tor shares Data\Tor
+            // with the Tor route) stop now, before another route can start. Retire() also keeps
+            // one that is about to launch its process from doing so (ProxyProcess.Launch).
+            var helpers = new List<ProxyBackend>();
+            lock (sync)
+            {
+                stopped = true;
+                helpers.AddRange(new[] { helper, trial, candidate }.Where(b => b != null));
+                helpers.AddRange(retiring); // being stopped by the search: wait for them too
+                helper = null;
+                trial = null;
+                candidate = null;
+                helperReady?.TrySetResult(false);
+            }
+            foreach (ProxyBackend b in helpers.Distinct())
+                b.Retire();
             foreach (TcpClient c in open.Keys.ToList())
             {
                 try
@@ -286,12 +709,44 @@ namespace DiscordUnblocker
                     byte[] hello = await ReadRecord(local, ct);
                     if (!OffersTls13(hello))
                     {
-                        if (!await helperReady.Task)
+                        // The app's own updater check may use a helper still being verified;
+                        // every other TLS 1.2 client waits (bounded) for a verified one.
+                        bool own = ProxyManager.IsOwnRequest(host);
+                        if (!own && hello.Length > 5 && hello[0] == 0x16 && hello[5] == 0x01)
+                            NoteTls12Client(target, port); // a real ClientHello, not stray bytes
+                        ProxyBackend h = own ? trial : null;
+                        if (h == null)
                         {
-                            Report("nohelper:" + target, $"{target}: TLS 1.2 client and no helper route");
-                            return;
+                            Task<bool> ready;
+                            lock (sync)
+                                ready = helperReady.Task;
+                            bool ok;
+                            if (ready.IsCompleted)
+                                ok = ready.Result;
+                            else
+                            {
+                                var held = System.Diagnostics.Stopwatch.StartNew();
+                                using (var wait = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                                {
+                                    Task first = await Task.WhenAny(ready, Task.Delay(HelperWait, wait.Token));
+                                    wait.Cancel(); // the timer ends with the wait, not after 180 s
+                                    ok = first == ready && ready.Result;
+                                }
+                                if (!ct.IsCancellationRequested)
+                                    Report("held:" + target, $"{target}: TLS 1.2 client held {held.ElapsedMilliseconds} ms until the helper search " + (ok ? "verified a helper" : "ended"), LogType.NORMAL);
+                            }
+                            if (ct.IsCancellationRequested)
+                                return;
+                            if (!ok)
+                            {
+                                Report("nohelper:" + target, $"{target}: TLS 1.2 client and no helper route");
+                                return;
+                            }
+                            h = helper;
+                            if (h == null)
+                                return; // replaced in the meantime; the client retries
                         }
-                        Report("helper:" + target, $"{target}: TLS 1.2 client, sent through {helper?.Name}", LogType.NORMAL);
+                        Report("helper:" + target + h.Name, $"{target}: TLS 1.2 client, sent through {h.Name}", LogType.NORMAL);
                         remote = new TcpClient { NoDelay = true };
                         NoInherit(remote.Client);
                         open[remote] = 0;

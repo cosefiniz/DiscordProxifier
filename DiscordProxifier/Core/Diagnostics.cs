@@ -58,6 +58,7 @@ namespace DiscordUnblocker
                 line($"Stopped part: {p.DeadPart}");
             Dictionary<string, string> secrets = PrivateValues(cfg);
             var allowed = new HashSet<string>(AlwaysShown, StringComparer.OrdinalIgnoreCase);
+            line(HelperLine(p.Direct, cfg, secrets, allowed));
             if (p.LastError != null)
                 line($"Last error: {p.LastError.Code} {MaskHosts(MaskAddresses(p.LastError.Arg, secrets, allowed))}");
 
@@ -249,6 +250,28 @@ namespace DiscordUnblocker
             }
         }
 
+        // The report's helper line. It carries failure texts (exception messages may name profile
+        // paths, a WARP endpoint or other hosts), so it is masked like the log lines.
+        public static string HelperLine(DirectBackend d, Configuration cfg, IDictionary<string, string> secrets, ISet<string> allowed)
+        {
+            return MaskHosts(MaskAddresses(Mask("Direct helper (TLS 1.2, Discord's updater): " + DescribeHelper(d, cfg)), secrets, allowed));
+        }
+
+        // The Direct route's helper: state, kind, whether it is needed, the last updater check
+        // and what failed. No bridge lines or keys: the reasons are the app's own messages.
+        static string DescribeHelper(DirectBackend d, Configuration cfg)
+        {
+            string remembered = cfg.DirectHelper ?? "none";
+            if (d == null)
+                return $"not in use (route isn't Direct); remembered kind: {remembered}; {DirectBackend.HelperNeedText()}";
+            string s = $"state {d.HelperStatus}{(d.HelperBusy ? " (searching)" : "")}, kind {d.HelperName ?? "-"}, remembered {remembered}, {DirectBackend.HelperNeedText()}";
+            if (d.HelperResult != null)
+                s += $"; last check {d.HelperCheckedAt:HH:mm:ss}: {d.HelperResult}";
+            if (!string.IsNullOrEmpty(d.HelperTried))
+                s += "; failed: " + d.HelperTried;
+            return s;
+        }
+
         // How many bridges of which kind, e.g. "2 obfs4, 1 vanilla". Only a transport name is
         // ever printed; a vanilla line starts with the bridge address, so it becomes "vanilla".
         static string DescribeBridges(string text)
@@ -301,6 +324,25 @@ namespace DiscordUnblocker
             }
             catch { }
             return Environment.OSVersion.Version + " (reported by .NET, may be capped)";
+        }
+
+        // Windows' build number (CurrentBuildNumber in the registry, not capped by the manifest
+        // like Environment.OSVersion); 0 when unknown.
+        public static int WindowsBuild()
+        {
+            try
+            {
+                using (var hklm = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine,
+                    Environment.Is64BitOperatingSystem ? Microsoft.Win32.RegistryView.Registry64 : Microsoft.Win32.RegistryView.Default))
+                using (var k = hklm.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion"))
+                {
+                    int b;
+                    if (k != null && int.TryParse(((k.GetValue("CurrentBuildNumber") ?? k.GetValue("CurrentBuild")) as string ?? "").Trim(), out b))
+                        return b;
+                }
+            }
+            catch { }
+            return 0;
         }
 
         // Formats the registry values; separate so it can be checked with sample values.

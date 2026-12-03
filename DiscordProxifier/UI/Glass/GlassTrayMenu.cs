@@ -93,7 +93,7 @@ namespace DiscordUnblocker.Glass
             head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             head.ColumnDefinitions.Add(new ColumnDefinition());
             var light = new StatusLight(8) { VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 6, 9, 0) };
-            Brush color = s.Kind == StatusKind.Connected ? GlassTheme.Success : s.Kind == StatusKind.Connecting ? GlassTheme.Warning
+            Brush color = s.Kind == StatusKind.Connected ? (s.Warning ? GlassTheme.Warning : GlassTheme.Success) : s.Kind == StatusKind.Connecting ? GlassTheme.Warning
                 : s.Kind == StatusKind.Down ? GlassTheme.Idle : GlassTheme.Danger;
             light.Set(color, false);
             head.Children.Add(light);

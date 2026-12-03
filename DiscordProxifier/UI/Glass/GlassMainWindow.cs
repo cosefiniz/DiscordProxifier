@@ -64,18 +64,18 @@ namespace DiscordUnblocker.Glass
         {
             public StatusKind Kind;
             public string Title, Sub, Button, Hint;
-            public bool Primary, Testing, AutoRoute;
+            public bool Primary, Testing, AutoRoute, Warning;
             public float? Progress;
 
             public static Shown Of(StatusInfo s, bool testing, bool autoRoute)
             {
-                return new Shown { Kind = s.Kind, Title = s.Title ?? "", Sub = s.Sub ?? "", Button = s.ButtonText ?? "", Hint = s.RouteHint ?? "", Primary = s.ButtonPrimary, Progress = s.Progress, Testing = testing, AutoRoute = autoRoute };
+                return new Shown { Kind = s.Kind, Title = s.Title ?? "", Sub = s.Sub ?? "", Button = s.ButtonText ?? "", Hint = s.RouteHint ?? "", Primary = s.ButtonPrimary, Progress = s.Progress, Testing = testing, AutoRoute = autoRoute, Warning = s.Warning };
             }
 
             public bool SameAs(Shown o)
             {
                 return o != null && Kind == o.Kind && Title == o.Title && Sub == o.Sub && Button == o.Button && Hint == o.Hint
-                    && Primary == o.Primary && Nullable.Equals(Progress, o.Progress) && Testing == o.Testing && AutoRoute == o.AutoRoute;
+                    && Primary == o.Primary && Nullable.Equals(Progress, o.Progress) && Testing == o.Testing && AutoRoute == o.AutoRoute && Warning == o.Warning;
             }
         }
 
@@ -472,7 +472,7 @@ namespace DiscordUnblocker.Glass
                     color = GlassTheme.Warning;
                     break;
                 case StatusKind.Connected:
-                    color = GlassTheme.Success;
+                    color = s.Warning ? GlassTheme.Warning : GlassTheme.Success;
                     break;
                 case StatusKind.Unhealthy:
                 case StatusKind.Failed:
@@ -570,7 +570,11 @@ namespace DiscordUnblocker.Glass
 
         // ---------------- preview (--glass-preview) ----------------
 
-        // States: connected, connecting, down, error, update, toast, menu, direct, noclient.
+        // States: connected, connecting, down, error, update, toast, menu, direct, noclient,
+        // helper (DP-603 warning, no own bridges), helper-own (own bridges + built-in tried),
+        // tor-own (DP-201 with the user's own bridges).
+        //
+        // helper* states show "Edit bridges" only for helper-own (the label depends on the settings).
         public static Window CreatePreview(AppController app, string state)
         {
             var client = new DiscordClient { Key = "Discord", Flavor = "Discord", DisplayName = "Discord", RootDir = @"C:\x", ShortcutPath = @"C:\x.lnk", ShortcutArgs = "--proxy-server=x" };
@@ -623,6 +627,27 @@ namespace DiscordUnblocker.Glass
                     break;
                 case "update":
                     cardError = AppError.For("UPDATE", "3.0.1");
+                    break;
+                case "helper":
+                case "helper-own":
+                    cardError = AppError.For("DP-603", null, state == "helper-own" ? ".own" : null);
+                    if (state == "helper-own")
+                        app.Config.TorBridges = "obfs4 192.0.2.77:4433 0123456789ABCDEF0123456789ABCDEF01234567 cert=x iat-mode=0";
+                    s.Warning = true;
+                    s.Sub = L.T("status.sub.helper");
+                    clientState = ClientState.Stopped;
+                    break;
+                case "tor-own":
+                    mode = 2;
+                    app.Config.TorBridges = "obfs4 192.0.2.77:4433 0123456789ABCDEF0123456789ABCDEF01234567 cert=x iat-mode=0";
+                    cardError = AppError.For("DP-201", null, ".own");
+                    s.Kind = StatusKind.Failed;
+                    s.Title = L.T("status.error");
+                    s.Sub = cardError.Title;
+                    s.ButtonText = L.T("btn.connect");
+                    s.ButtonPrimary = true;
+                    s.RouteHint = L.T("route.tor.hint");
+                    clientState = ClientState.Stopped;
                     break;
                 case "direct":
                     clientState = ClientState.RunningDirect;

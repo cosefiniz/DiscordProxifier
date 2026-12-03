@@ -33,6 +33,9 @@ namespace DiscordUnblocker
         public static readonly Color InfoBorder = Color.FromArgb(62, 72, 128);
         public static readonly Color InfoText = Color.FromArgb(200, 206, 232);
         public static readonly Color DangerText = Color.FromArgb(214, 198, 199);
+        public static readonly Color WarningBg = Color.FromArgb(41, 36, 25);
+        public static readonly Color WarningBorder = Color.FromArgb(98, 80, 36);
+        public static readonly Color WarningText = Color.FromArgb(222, 213, 192);
 
         public static readonly Font Body = new Font("Segoe UI", 9.5f);
         public static readonly Font Small = new Font("Segoe UI", 8.5f);

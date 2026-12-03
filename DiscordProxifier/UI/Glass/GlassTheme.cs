@@ -33,7 +33,7 @@ namespace DiscordUnblocker.Glass
         public Color AccentTop, AccentBottom, AccentText, OnAccent, AccentGlow;
         public Color ToggleOff, Knob;
         public Color Success, Warning, Danger, Idle;
-        public Color InfoTint, DangerTint, InfoIcon, DangerIcon;
+        public Color InfoTint, DangerTint, InfoIcon, DangerIcon, WarningTint, WarningIcon;
         public Color WindowRim;
         public Color Shadow;
         public double ShadowOpacity;
@@ -87,6 +87,8 @@ namespace DiscordUnblocker.Glass
                         DangerTint = C(255, 92, 92, 52),
                         InfoIcon = C(48, 50, 62),
                         DangerIcon = C(205, 48, 56),
+                        WarningTint = C(255, 190, 60, 60),
+                        WarningIcon = C(166, 106, 0),
                         WindowRim = K(30),
                         Shadow = C(40, 44, 80),
                         ShadowOpacity = 0.28,
@@ -132,6 +134,8 @@ namespace DiscordUnblocker.Glass
                         DangerTint = C(255, 96, 96, 60),
                         InfoIcon = C(206, 214, 255),
                         DangerIcon = C(255, 150, 150),
+                        WarningTint = C(250, 196, 70, 58),
+                        WarningIcon = C(255, 214, 120),
                         WindowRim = W(46),
                         Shadow = C(0, 0, 10),
                         ShadowOpacity = 0.5,
@@ -177,6 +181,8 @@ namespace DiscordUnblocker.Glass
                         DangerTint = C(255, 90, 90, 40),
                         InfoIcon = C(190, 200, 255),
                         DangerIcon = C(255, 140, 140),
+                        WarningTint = C(240, 180, 41, 40),
+                        WarningIcon = C(250, 200, 90),
                         WindowRim = W(34),
                         Shadow = C(0, 0, 0),
                         ShadowOpacity = 0.6,
@@ -215,6 +221,8 @@ namespace DiscordUnblocker.Glass
         public static readonly SolidColorBrush DangerTint = new SolidColorBrush();
         public static readonly SolidColorBrush InfoIcon = new SolidColorBrush();
         public static readonly SolidColorBrush DangerIcon = new SolidColorBrush();
+        public static readonly SolidColorBrush WarningTint = new SolidColorBrush();
+        public static readonly SolidColorBrush WarningIcon = new SolidColorBrush();
         public static readonly LinearGradientBrush Glass = Vertical();
         public static readonly LinearGradientBrush Rim = Diagonal3();
         public static readonly LinearGradientBrush Sheen = Vertical();
@@ -301,6 +309,8 @@ namespace DiscordUnblocker.Glass
             Set(DangerTint, p.DangerTint, d);
             Set(InfoIcon, p.InfoIcon, d);
             Set(DangerIcon, p.DangerIcon, d);
+            Set(WarningTint, p.WarningTint, d);
+            Set(WarningIcon, p.WarningIcon, d);
             Set(ControlRim, p.ControlRim, d);
             Set(Glass, d, p.GlassTop, p.GlassBottom);
             Set(Rim, d, p.RimTop, p.RimMid, p.RimBottom);

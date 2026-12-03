@@ -7,8 +7,9 @@ using System.Windows.Media.Animation;
 
 namespace DiscordUnblocker.Glass
 {
-    // Card that explains an AppError with one-click fixes (red tint), or announces something
-    // like an available update (accent tint). It springs open (height + fade) and folds away.
+    // Card that explains an AppError with one-click fixes (red tint), a warning (amber tint:
+    // connected, but something only partly works), or announces something like an available
+    // update (accent tint). It springs open (height + fade) and folds away.
     // Error stays set until the card has fully folded, like the classic ErrorCard.
     public class GlassCard : Border
     {
@@ -104,8 +105,8 @@ namespace DiscordUnblocker.Glass
             error = e;
             notifyOnClose = false;
             bool info = e.IsInfo;
-            tint.Background = info ? GlassTheme.InfoTint : GlassTheme.DangerTint;
-            Brush accent = info ? GlassTheme.InfoIcon : GlassTheme.DangerIcon;
+            tint.Background = info ? GlassTheme.InfoTint : e.IsWarning ? GlassTheme.WarningTint : GlassTheme.DangerTint;
+            Brush accent = info ? GlassTheme.InfoIcon : e.IsWarning ? GlassTheme.WarningIcon : GlassTheme.DangerIcon;
             icon.Text = info ? Glyph.Info : Glyph.Warning;
             icon.Foreground = accent;
             code.Foreground = accent;

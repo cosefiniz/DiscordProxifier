@@ -439,7 +439,7 @@ namespace DiscordUnblocker
                     dot.Set(Theme.Warning, true);
                     break;
                 case StatusKind.Connected:
-                    dot.Set(Theme.Success, false);
+                    dot.Set(s.Warning ? Theme.Warning : Theme.Success, false);
                     break;
                 case StatusKind.Unhealthy:
                 case StatusKind.Failed:

@@ -18,7 +18,9 @@ namespace DiscordUnblocker
         NewCircuit,
         InstallUpdate,
         ReleaseNotes,
-        Repair
+        Repair,
+        RetryHelper, // DP-603: look for a working route for Discord's updater again (Direct stays up)
+        UseWarp      // switch the route to WARP by hand (asks for Cloudflare's terms if needed)
     }
 
     // A user-facing problem: a stable code (DP-xxx), an argument for the localized
@@ -33,9 +35,27 @@ namespace DiscordUnblocker
         // instead of a DP code.
         public bool IsInfo;
 
-        public string Title => string.Format(L.T(Code + ".t"), Arg ?? "");
+        // Warning cards (amber): something works only partly; the connection itself is up.
+        public bool IsWarning;
+
+        // Text variant: the title and description come from "<Code><Variant>.t/.d" when set
+        // (e.g. DP-201 with the user's own bridges), falling back to the code's own text.
+        public string Variant;
+
+        public string Title => string.Format(Text(".t"), Arg ?? "");
         public string DisplayCode => IsInfo ? (string.IsNullOrEmpty(Arg) ? "" : "v" + Arg) : Code;
-        public string Description => string.Format(L.T(Code + ".d"), Arg ?? "");
+        public string Description => string.Format(Text(".d"), Arg ?? "");
+
+        string Text(string suffix)
+        {
+            if (!string.IsNullOrEmpty(Variant))
+            {
+                string v = L.T(Code + Variant + suffix);
+                if (v != Code + Variant + suffix)
+                    return v;
+            }
+            return L.T(Code + suffix);
+        }
 
         public AppError(string code, string arg, params ErrorAction[] actions)
         {
@@ -44,7 +64,14 @@ namespace DiscordUnblocker
             Actions = actions;
         }
 
-        public static AppError For(string code, string arg = null)
+        public static AppError For(string code, string arg = null, string variant = null)
+        {
+            AppError e = Make(code, arg, variant);
+            e.Variant = variant;
+            return e;
+        }
+
+        static AppError Make(string code, string arg, string variant)
         {
             switch (code)
             {
@@ -55,7 +82,10 @@ namespace DiscordUnblocker
                 case "DP-103":
                     return new AppError(code, arg, ErrorAction.OpenFolder, ErrorAction.Retry);
                 case "DP-201":
-                    return new AppError(code, arg, ErrorAction.AddBridges, ErrorAction.SwitchMode);
+                    // With the user's own bridges ("own"): they are what failed; the logs show why.
+                    return variant == ".own"
+                        ? new AppError(code, arg, ErrorAction.AddBridges, ErrorAction.SwitchMode, ErrorAction.OpenLogs)
+                        : new AppError(code, arg, ErrorAction.AddBridges, ErrorAction.SwitchMode);
                 case "DP-202":
                     return new AppError(code, arg, ErrorAction.Retry, ErrorAction.OpenLogs);
                 case "DP-203":
@@ -76,6 +106,9 @@ namespace DiscordUnblocker
                     return new AppError(code, arg, ErrorAction.SwitchMode, ErrorAction.Retry);
                 case "DP-602":
                     return new AppError(code, arg, ErrorAction.SwitchMode, ErrorAction.Retry);
+                case "DP-603":
+                    // A warning: Direct works, only the route for Discord's updater (TLS 1.2) doesn't.
+                    return new AppError(code, arg, ErrorAction.AddBridges, ErrorAction.UseWarp, ErrorAction.RetryHelper) { IsWarning = true };
                 case "UPDATE":
                     return new AppError(code, arg, ErrorAction.InstallUpdate, ErrorAction.ReleaseNotes) { IsInfo = true };
                 case "DP-501":
@@ -95,6 +128,10 @@ namespace DiscordUnblocker
     {
         public readonly string Code;
         public readonly string Arg;
+
+        // Text variant for the card (AppError.Variant), e.g. ".own" when the user's own Tor
+        // bridges were what failed.
+        public string Variant { get; set; }
 
         public ProxyFailure(string code, string arg = null, string logMessage = null)
             : base(logMessage ?? code + (arg != null ? ": " + arg : ""))

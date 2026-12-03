@@ -645,7 +645,7 @@ namespace DiscordUnblocker
 
         public AppError Error => error;
         public AppError LastDismissed { get; private set; } // the card the user just closed
-        Color CardBg => error != null && error.IsInfo ? Theme.InfoBg : Theme.DangerBg;
+        Color CardBg => error != null && error.IsInfo ? Theme.InfoBg : error != null && error.IsWarning ? Theme.WarningBg : Theme.DangerBg;
         public int CurrentHeight => (int)(fullHeight * open);
 
         public void ShowError(AppError e)
@@ -734,7 +734,7 @@ namespace DiscordUnblocker
             Theme.Smooth(g);
             using (GraphicsPath p = Theme.Round(new RectangleF(0.5f, 0.5f, Width - 1.5f, Math.Max(2, fullHeight) - 1.5f), Theme.S(10)))
             using (var b = new SolidBrush(CardBg))
-            using (var pen = new Pen(error != null && error.IsInfo ? Theme.InfoBorder : Theme.DangerBorder))
+            using (var pen = new Pen(error != null && error.IsInfo ? Theme.InfoBorder : error != null && error.IsWarning ? Theme.WarningBorder : Theme.DangerBorder))
             {
                 g.FillPath(b, p);
                 g.DrawPath(pen, p);
@@ -747,13 +747,13 @@ namespace DiscordUnblocker
                 return;
             Graphics g = e.Graphics;
             int pad = Theme.S(14);
-            Color accent = error.IsInfo ? Theme.Accent : Theme.Danger;
+            Color accent = error.IsInfo ? Theme.Accent : error.IsWarning ? Theme.Warning : Theme.Danger;
             Theme.DrawText(g, error.IsInfo ? Theme.Glyph.Info : Theme.Glyph.Warning, Theme.Icons(12), new Rectangle(pad, pad, Theme.S(22), Theme.S(24)), accent, TextFormatFlags.VerticalCenter);
             int codeW = TextRenderer.MeasureText(error.DisplayCode, Theme.Mono).Width;
             Theme.DrawText(g, error.Title, Theme.Strong, new Rectangle(pad + Theme.S(26), pad, Width - pad * 2 - Theme.S(26) - codeW - Theme.S(30), Theme.S(24)), Theme.Text, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
             Theme.DrawText(g, error.DisplayCode, Theme.Mono, new Rectangle(Width - pad - Theme.S(30) - codeW, pad, codeW, Theme.S(24)), accent, TextFormatFlags.VerticalCenter);
             int textW = Width - pad * 2;
-            Theme.DrawText(g, error.Description, Theme.Small, new Rectangle(pad, pad + Theme.S(30), textW, 400), error.IsInfo ? Theme.InfoText : Theme.DangerText, TextFormatFlags.WordBreak);
+            Theme.DrawText(g, error.Description, Theme.Small, new Rectangle(pad, pad + Theme.S(30), textW, 400), error.IsInfo ? Theme.InfoText : error.IsWarning ? Theme.WarningText : Theme.DangerText, TextFormatFlags.WordBreak);
         }
 
         protected override void OnResize(EventArgs e)
