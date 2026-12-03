@@ -28,7 +28,8 @@
   </PropertyGroup>
   <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Release|AnyCPU' ">
     <PlatformTarget>AnyCPU</PlatformTarget>
-    <DebugType>pdbonly</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <DebugType>none</DebugType>
     <Optimize>true</Optimize>
     <OutputPath>bin\Release\</OutputPath>
     <DefineConstants>TRACE</DefineConstants>
@@ -232,6 +233,7 @@
     <Compile Include="UI\Glass\GlassLogsWindow.cs" />
     <Compile Include="UI\Glass\GlassMainWindow.cs" />
     <Compile Include="UI\Glass\GlassMenu.cs" />
+    <Compile Include="UI\Glass\GlassNoticeWindow.cs" />
     <Compile Include="UI\Glass\GlassRepairWindow.cs" />
     <Compile Include="UI\Glass\GlassSettingsWindow.cs" />
     <Compile Include="UI\Glass\GlassSurface.cs" />

@@ -207,9 +207,47 @@ namespace DiscordUnblocker
             route.SetIndex(ProxyModes.Index(app.Mode), animate);
         }
 
-        public bool Confirm(string title, string body)
+        public bool Confirm(string title, string body, string okText = null)
         {
             return MessageBox.Show(this, body, title, MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes;
+        }
+
+        // The notice is the Liquid Glass window in the dark tone, like the classic look's banners.
+        // Modal (a modeless WPF window in a WinForms loop gets no keyboard input), owned by this form.
+        // Open while the notice's nested WPF loop runs; Shutdown closes it so tray Exit can't be
+        // held up by that loop.
+        Glass.GlassNoticeWindow openNotice;
+
+        public bool ShowNotice()
+        {
+            var w = new Glass.GlassNoticeWindow { WindowStartupLocation = System.Windows.WindowStartupLocation.Manual };
+            new System.Windows.Interop.WindowInteropHelper(w).Owner = Handle;
+            w.SourceInitialized += (s, e) =>
+            {
+                // Centre on this form, kept inside the working area of the form's own screen
+                // (which can sit above or left of the primary one, at negative coordinates).
+                // WPF works in DIPs, the form in pixels.
+                double k = Theme.Scale <= 0 ? 1 : Theme.Scale;
+                w.Measure(new System.Windows.Size(w.Width, double.PositiveInfinity));
+                double width = w.Width, height = w.DesiredSize.Height;
+                Rectangle wa = Screen.FromControl(this).WorkingArea;
+                double left = (Left + Width / 2.0) / k - width / 2;
+                double top = (Top + Height / 2.0) / k - height / 2;
+                left = Math.Max(wa.Left / k, Math.Min(left, wa.Right / k - width));
+                top = Math.Max(wa.Top / k, Math.Min(top, wa.Bottom / k - height));
+                w.Left = left;
+                w.Top = top;
+            };
+            openNotice = w;
+            try
+            {
+                w.ShowDialog();
+            }
+            finally
+            {
+                openNotice = null;
+            }
+            return w.Acknowledged;
         }
 
         public string PickFolder(string description, string startPath)
@@ -227,14 +265,15 @@ namespace DiscordUnblocker
                 AppUpdate = app.CheckAppUpdate,
                 Repair = app.OpenRepair,
                 Report = app.CreateReport,
+                Remove = app.RemoveFromDiscord,
                 SwitchAppearance = app.SwitchAppearance
             })
                 w.ShowDialog(this);
         }
 
-        public async Task ShowRepairAsync(Func<IRepairView, Task> run)
+        public async Task ShowRepairAsync(Func<IRepairView, Task> run, bool removal = false)
         {
-            using (var w = new RepairWindow())
+            using (var w = new RepairWindow(removal))
             {
                 w.ReportClicked = async b =>
                 {
@@ -243,10 +282,19 @@ namespace DiscordUnblocker
                     b.Text = result;
                     b.Width = b.PreferredWidth();
                 };
-                w.Shown += async (s, e) => await run(w);
+                Task running = null;
+                w.Running = true; // no closing (X, Esc, Alt+F4) until the run has ended
+                w.Shown += (s, e) =>
+                {
+                    if (running == null)
+                        running = w.RunGuarded(run, app.Logger);
+                };
                 w.ShowDialog(this);
+                // Normally finished already; after an Application.Exit mid-run the form is gone
+                // and Step/Done/Finish do nothing, so the rest of the run just completes.
+                if (running != null)
+                    await running;
             }
-            await Task.CompletedTask;
         }
 
         public void ShowLogs()
@@ -276,6 +324,13 @@ namespace DiscordUnblocker
 
         public void Shutdown()
         {
+            // The notice runs a nested WPF message loop: end it first, so the WinForms loop is
+            // what Application.Exit ends (Exit was clicked in the tray while it was open).
+            try
+            {
+                openNotice?.Close();
+            }
+            catch { }
             Application.Exit();
         }
 

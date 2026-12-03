@@ -4,7 +4,9 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Management;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 
@@ -15,6 +17,34 @@ namespace DiscordUnblocker
         Stopped,
         RunningWithProxy,
         RunningDirect
+    }
+
+    public enum RemovalFailReason
+    {
+        InUse, // still locked after closing that install's Discord
+        Other,
+        NotOurs, // a version.dll this app didn't put there: left alone (not a failure)
+        NotDiscordFolder // an app-* folder without a Discord exe: left alone (not a failure)
+    }
+
+    public class RemovalFailure
+    {
+        public string Client; // display name, may be null for an extra shortcut
+        public string Path;
+        public RemovalFailReason Reason;
+        public string Message;
+    }
+
+    // What "Remove from Discord" did (DiscordClients.RemoveDlls / RestoreShortcuts).
+    public class RemovalResult
+    {
+        public readonly List<string> DllsRemoved = new List<string>();
+        public readonly List<RemovalFailure> DllFailures = new List<RemovalFailure>();
+        public readonly List<string> ShortcutsRestored = new List<string>();
+        public readonly List<RemovalFailure> ShortcutFailures = new List<RemovalFailure>();
+        public readonly List<string> ClosedClients = new List<string>(); // installs whose Discord was closed
+        // version.dll files that are not ours (or sit in a folder that isn't Discord's): untouched.
+        public readonly List<RemovalFailure> LeftAlone = new List<RemovalFailure>();
     }
 
     // One Discord installation (stable, PTB, Canary, Development or a custom folder).
@@ -61,7 +91,8 @@ namespace DiscordUnblocker
             return Version.TryParse(s, out v) ? v : new Version(0, 0);
         }
 
-        public bool ShortcutProxied => ShortcutArgs != null && ShortcutArgs.Contains("proxy-server");
+        // The shortcut carries our proxy flag (any port); a user's own --proxy-server is not ours.
+        public bool ShortcutProxied => DiscordClients.HasOurProxyArgument(ShortcutArgs);
     }
 
     public class DiscordClients
@@ -249,15 +280,48 @@ namespace DiscordUnblocker
             return $"--processStart {c.ExeName} {ProxyArgument(c, gostPort)}";
         }
 
+        // The one definition of "our proxy argument": what ProxyArgument writes, and what every
+        // earlier version wrote (s0rp's 01A: "--a=--proxy-server=http://127.0.0.1:<GostPort>";
+        // v2+: the same, or without "--a=" for Discord's newer launcher). localhost is accepted
+        // as well. It must be one whole argument (optionally quoted), http only, any port, so a
+        // user's own proxy (socks5://127.0.0.1:1080, a remote host, a list) is never ours.
+        static readonly Regex OurProxyArg = new Regex(
+            @"(?<=^|\s)""?(?:--a=)?--proxy-server=http://(?:127\.0\.0\.1|localhost):[0-9]{1,5}/?""?(?=\s|$)",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        public static bool HasOurProxyArgument(string args)
+        {
+            return !string.IsNullOrEmpty(args) && OurProxyArg.IsMatch(args);
+        }
+
         // ---------- running state ----------
 
+        // True when the exe path belongs to this install (it lies under its root folder). Another
+        // install of the same flavor (a second copy, a test folder) has the same process name
+        // but must never be counted or closed as this one.
+        static bool BelongsTo(DiscordClient c, string exePath)
+        {
+            if (string.IsNullOrEmpty(exePath) || string.IsNullOrEmpty(c.RootDir))
+                return false;
+            try
+            {
+                string root = Path.GetFullPath(c.RootDir).TrimEnd('\\') + "\\";
+                return Path.GetFullPath(exePath).StartsWith(root, StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         // Reads the main Discord process command line (the one without --type=) via WMI.
+        // Only processes started from this install's folder count.
         public ClientState GetState(DiscordClient c, string gostPort)
         {
             try
             {
                 using (var searcher = new ManagementObjectSearcher(
-                    $"SELECT CommandLine FROM Win32_Process WHERE Name = '{c.ExeName}'"))
+                    $"SELECT CommandLine, ExecutablePath FROM Win32_Process WHERE Name = '{c.ExeName}'"))
                 {
                     bool any = false;
                     var re = new Regex(@"(^|\s)--proxy-server=http://127\.0\.0\.1:" + Regex.Escape(gostPort) + @"(\s|$)");
@@ -265,6 +329,8 @@ namespace DiscordUnblocker
                     {
                         string cmd = mo["CommandLine"] as string ?? "";
                         if (cmd.Contains("--type="))
+                            continue;
+                        if (!BelongsTo(c, mo["ExecutablePath"] as string))
                             continue;
                         any = true;
                         if (re.IsMatch(cmd))
@@ -275,16 +341,32 @@ namespace DiscordUnblocker
             }
             catch
             {
-                return Process.GetProcessesByName(c.Flavor).Length > 0 ? ClientState.RunningDirect : ClientState.Stopped;
+                bool running = false;
+                foreach (Process p in Process.GetProcessesByName(c.Flavor))
+                {
+                    try
+                    {
+                        running |= BelongsTo(c, ImagePath(p));
+                    }
+                    catch { }
+                    finally
+                    {
+                        p.Dispose();
+                    }
+                }
+                return running ? ClientState.RunningDirect : ClientState.Stopped;
             }
         }
 
+        // Closes this install's Discord processes only (matched by exe path, not just by name).
         public void Kill(DiscordClient c)
         {
             foreach (Process p in Process.GetProcessesByName(c.Flavor))
             {
                 try
                 {
+                    if (!BelongsTo(c, ImagePath(p)))
+                        continue;
                     p.Kill();
                     p.WaitForExit(3000);
                 }
@@ -335,12 +417,110 @@ namespace DiscordUnblocker
                 return BitConverter.ToString(sha.ComputeHash(s));
         }
 
+        // Lowercase hex SHA-256, as in manifest.json and sha256sum. Readable while Discord has
+        // the DLL loaded (the loader shares read access).
+        static string HexHash(string file)
+        {
+            using (var sha = SHA256.Create())
+            using (var s = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                return BitConverter.ToString(sha.ComputeHash(s)).Replace("-", "").ToLowerInvariant();
+        }
+
+        // version.dll builds earlier versions of this app put into Discord, from every blob ever
+        // committed at dist/x64/version.dll and dist/x86/version.dll (git log --all). The
+        // upstream builds carry no version resource (ProductName etc. are empty), so only the
+        // hash identifies them. Our own dp-* builds also say ProductName "Discord Proxifier".
+        static readonly HashSet<string> KnownDllHashes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            // aiqinxuancai/discord-proxy v0.0.13 (upstream; shipped by v2.0.2 - v3.1.0, commit 60cd293)
+            "3b34158840883789a8e0ef5d001d9e9d51badd224f4c2d207ddcf278098aab97", // x64
+            "1252c8d19586efc0aae9a78af0677db6578217c26447ad8de9b1fef1c8fd00d9", // x86
+            // dp-1.0.0 (our own build, commit b349dc0)
+            "9a35a9a46d2c85d217448b9a8b13c640c4500496d4a6855638c6d494a8fd4981", // x64
+            "b106b8d4ed4201456afa4f6c61197a03763f48e44848eacf047939325a27641e", // x86
+        };
+
+        // True when this version.dll is one this app installs or installed: our own build (by its
+        // version resource), the same file as Data\x64 or Data\x86, or a known earlier build.
+        public bool IsOurDll(string file)
+        {
+            try
+            {
+                if (FileVersionInfo.GetVersionInfo(file).ProductName == "Discord Proxifier")
+                    return true;
+            }
+            catch { }
+            string h;
+            try
+            {
+                h = HexHash(file);
+            }
+            catch
+            {
+                return false;
+            }
+            if (KnownDllHashes.Contains(h))
+                return true;
+            foreach (string arch in new[] { "x64", "x86" })
+            {
+                string mine = Path.Combine(dataDir, arch, "version.dll");
+                try
+                {
+                    if (File.Exists(mine) && HexHash(mine) == h)
+                        return true;
+                }
+                catch { }
+            }
+            return false;
+        }
+
+        // An app-* folder of a real Discord install: it holds one of Discord's exes.
+        static bool IsDiscordAppFolder(string app)
+        {
+            return Flavors.Any(f => File.Exists(Path.Combine(app, f + ".exe")));
+        }
+
+        // Installs (by root folder) where "Remove from Discord" ran: PrepareNewAppFolder leaves
+        // them alone until Launch or Repair installs the DLL again (EnsureDll). In memory only,
+        // so after an app restart a leftover of ours in an older app-* folder counts again.
+        readonly HashSet<string> removedRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        static string RootKey(DiscordClient c)
+        {
+            try
+            {
+                return Path.GetFullPath(c.RootDir).TrimEnd('\\');
+            }
+            catch
+            {
+                return c.RootDir ?? "";
+            }
+        }
+
+        bool IsRemoved(DiscordClient c)
+        {
+            lock (removedRoots)
+                return removedRoots.Contains(RootKey(c));
+        }
+
+        void SetRemoved(DiscordClient c, bool removed)
+        {
+            lock (removedRoots)
+            {
+                if (removed)
+                    removedRoots.Add(RootKey(c));
+                else
+                    removedRoots.Remove(RootKey(c));
+            }
+        }
+
         // Puts the right version.dll into the newest app folder. Discord is only closed when the
         // DLL there is missing or outdated and the file is locked by a running Discord.
         // Returns false when no DLL is available (DP-502).
         public bool EnsureDll(DiscordClient c, out bool killedDiscord)
         {
             killedDiscord = false;
+            SetRemoved(c, false); // Launch / Repair: the install uses the DLL again
             string app = c.LatestAppDir;
             if (app == null)
                 return false;
@@ -385,10 +565,29 @@ namespace DiscordUnblocker
 
         // Called periodically: after a Discord self-update the new app folder has no DLL yet.
         // Copy it without touching the running Discord (the new folder isn't loaded yet).
+        // Only for an install that uses it: its shortcut starts Discord through the proxy, or an
+        // older app-* folder still holds our version.dll. After "Remove from Discord" neither is
+        // normally true; and until Launch or Repair (EnsureDll) the install is skipped anyway,
+        // so a leftover DLL that couldn't be deleted doesn't bring it back in this run.
         public void PrepareNewAppFolder(DiscordClient c)
         {
+            if (IsRemoved(c))
+                return;
             string app = c.LatestAppDir;
             if (app == null || File.Exists(Path.Combine(app, "version.dll")))
+                return;
+            bool installed;
+            try
+            {
+                installed = c.ShortcutProxied || Directory.GetDirectories(c.RootDir, "app-*")
+                    .Any(d => !d.Equals(app, StringComparison.OrdinalIgnoreCase) && File.Exists(Path.Combine(d, "version.dll"))
+                        && IsDiscordAppFolder(d) && IsOurDll(Path.Combine(d, "version.dll")));
+            }
+            catch
+            {
+                installed = false;
+            }
+            if (!installed)
                 return;
             string source = DllSourceFor(c, app);
             if (!File.Exists(source))
@@ -399,6 +598,241 @@ namespace DiscordUnblocker
                 logger.Log($"Discord updated; installed version.dll into {app}");
             }
             catch { }
+        }
+
+        // ---------- remove from Discord ----------
+
+        // Deletes our version.dll from every app-* folder of each install (Discord ships none
+        // there; older folders may still hold one from before a Discord update). Only folders
+        // that hold a Discord exe are touched, and only a DLL that IsOurDll recognises is
+        // deleted; anything else is reported in LeftAlone. A file of ours in use by that
+        // install's own Discord is freed by closing only the processes running from the folders
+        // that hold such a file, then deleted. Discord is not started again.
+        public void RemoveDlls(IEnumerable<DiscordClient> clients, RemovalResult r)
+        {
+            foreach (DiscordClient c in clients)
+            {
+                SetRemoved(c, true); // PrepareNewAppFolder: hands off until Launch / Repair
+                string[] apps;
+                try
+                {
+                    apps = Directory.Exists(c.RootDir) ? Directory.GetDirectories(c.RootDir, "app-*") : new string[0];
+                }
+                catch (Exception ex)
+                {
+                    r.DllFailures.Add(new RemovalFailure { Client = c.DisplayName, Path = c.RootDir, Reason = RemovalFailReason.Other, Message = ex.Message });
+                    continue;
+                }
+                var locked = new List<string>();
+                foreach (string app in apps)
+                {
+                    string f = Path.Combine(app, "version.dll");
+                    if (!File.Exists(f))
+                        continue;
+                    if (!IsDiscordAppFolder(app))
+                    {
+                        logger.Log($"Left alone (no Discord exe in the folder): {f}", LogType.WARNING);
+                        r.LeftAlone.Add(new RemovalFailure { Client = c.DisplayName, Path = f, Reason = RemovalFailReason.NotDiscordFolder, Message = "no Discord exe in the folder" });
+                        continue;
+                    }
+                    if (!IsOurDll(f))
+                    {
+                        logger.Log($"Left alone (not ours): {f}", LogType.WARNING);
+                        r.LeftAlone.Add(new RemovalFailure { Client = c.DisplayName, Path = f, Reason = RemovalFailReason.NotOurs, Message = "not ours" });
+                        continue;
+                    }
+                    Exception err = TryDelete(f);
+                    if (err == null)
+                    {
+                        r.DllsRemoved.Add(f);
+                        logger.Log($"Removed {f}");
+                    }
+                    else if (err is IOException || err is UnauthorizedAccessException)
+                        locked.Add(f); // loaded by a running Discord
+                    else
+                        r.DllFailures.Add(new RemovalFailure { Client = c.DisplayName, Path = f, Reason = RemovalFailReason.Other, Message = err.Message });
+                }
+                if (locked.Count == 0)
+                    continue;
+
+                int closed = CloseProcessesIn(c, locked.Select(Path.GetDirectoryName));
+                if (closed > 0)
+                {
+                    r.ClosedClients.Add(c.DisplayName);
+                    logger.Log($"Closed {closed} {c.DisplayName} process(es) to remove version.dll", LogType.WARNING);
+                }
+                foreach (string f in locked)
+                {
+                    Exception err = null;
+                    for (int attempt = 0; attempt < 6; attempt++)
+                    {
+                        Thread.Sleep(500); // the loader lets go of the file shortly after the process ends
+                        err = TryDelete(f);
+                        if (err == null)
+                            break;
+                    }
+                    if (err == null)
+                    {
+                        r.DllsRemoved.Add(f);
+                        logger.Log($"Removed {f}");
+                    }
+                    else
+                    {
+                        logger.Log($"Could not remove {f}: {err.Message}", LogType.ERROR);
+                        r.DllFailures.Add(new RemovalFailure
+                        {
+                            Client = c.DisplayName,
+                            Path = f,
+                            Reason = err is IOException || err is UnauthorizedAccessException ? RemovalFailReason.InUse : RemovalFailReason.Other,
+                            Message = err.Message
+                        });
+                    }
+                }
+            }
+        }
+
+        static Exception TryDelete(string file)
+        {
+            try
+            {
+                FileAttributes a = File.GetAttributes(file);
+                if ((a & FileAttributes.ReadOnly) != 0)
+                    File.SetAttributes(file, a & ~FileAttributes.ReadOnly);
+                File.Delete(file);
+                return File.Exists(file) ? new IOException("The file is still there") : null;
+            }
+            catch (Exception ex)
+            {
+                return ex;
+            }
+        }
+
+        // Removes our proxy flag (OurProxyArg) and nothing else.
+        public static string StripProxyArgument(string args)
+        {
+            if (string.IsNullOrEmpty(args))
+                return args ?? "";
+            if (!OurProxyArg.IsMatch(args))
+                return args.Trim();
+            string s = OurProxyArg.Replace(args, " ");
+            return Regex.Replace(s, @"\s{2,}", " ").Trim();
+        }
+
+        // Puts shortcuts that carry our proxy flag back to their plain form (the flag is removed,
+        // everything else stays). extraLinks: other .lnk files to check, e.g. the whole
+        // Start menu "Discord Inc" folder.
+        public void RestoreShortcuts(IEnumerable<DiscordClient> clients, IEnumerable<string> extraLinks, RemovalResult r)
+        {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var links = clients.Where(c => c.ShortcutPath != null).Select(c => Tuple.Create(c.ShortcutPath, c))
+                .Concat((extraLinks ?? new string[0]).Select(p => Tuple.Create(p, (DiscordClient)null)));
+            foreach (Tuple<string, DiscordClient> l in links)
+            {
+                string lnk = l.Item1;
+                if (!seen.Add(lnk) || !File.Exists(lnk))
+                    continue;
+                try
+                {
+                    var shell = new IWshRuntimeLibrary.WshShell();
+                    var link = (IWshRuntimeLibrary.IWshShortcut)shell.CreateShortcut(lnk);
+                    string before = link.Arguments ?? "";
+                    string after = StripProxyArgument(before);
+                    if (after == before.Trim() || !OurProxyArg.IsMatch(before))
+                        continue;
+                    link.Arguments = after;
+                    link.Save();
+                    if (l.Item2 != null)
+                        l.Item2.ShortcutArgs = after;
+                    r.ShortcutsRestored.Add(lnk);
+                    logger.Log($"Shortcut '{Path.GetFileName(lnk)}' restored: {after}");
+                }
+                catch (Exception ex)
+                {
+                    logger.Log($"Could not restore shortcut {lnk}: {ex.Message}", LogType.ERROR);
+                    r.ShortcutFailures.Add(new RemovalFailure { Client = l.Item2?.DisplayName, Path = lnk, Reason = RemovalFailReason.Other, Message = ex.Message });
+                }
+            }
+        }
+
+        // The Start menu folder the Discord installer writes its shortcuts into.
+        public static IEnumerable<string> StartMenuShortcuts()
+        {
+            string dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                @"Microsoft\Windows\Start Menu\Programs\Discord Inc"
+            );
+            try
+            {
+                return Directory.Exists(dir) ? Directory.GetFiles(dir, "*.lnk") : new string[0];
+            }
+            catch
+            {
+                return new string[0];
+            }
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern bool QueryFullProcessImageName(IntPtr process, int flags, StringBuilder name, ref int size);
+
+        [DllImport("kernel32.dll")]
+        static extern bool CloseHandle(IntPtr h);
+
+        // Full path of a process's exe; works across 32/64-bit (Process.MainModule doesn't). null if unknown.
+        static string ImagePath(Process p)
+        {
+            IntPtr h = OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, false, p.Id);
+            if (h == IntPtr.Zero)
+                return null;
+            try
+            {
+                var sb = new StringBuilder(1024);
+                int size = sb.Capacity;
+                return QueryFullProcessImageName(h, 0, sb, ref size) ? sb.ToString(0, size) : null;
+            }
+            finally
+            {
+                CloseHandle(h);
+            }
+        }
+
+        // Closes the processes started from the given app-* folders of this install (those that
+        // hold a locked version.dll of ours), and nothing else: other folders, another install
+        // of the same flavor, or anything whose path can't be read, is left alone.
+        public int CloseProcessesIn(DiscordClient c, IEnumerable<string> appDirs)
+        {
+            string root = Path.GetFullPath(c.RootDir).TrimEnd('\\') + "\\";
+            List<string> dirs = (appDirs ?? new string[0])
+                .Where(d => !string.IsNullOrEmpty(d))
+                .Select(d => Path.GetFullPath(d).TrimEnd('\\') + "\\")
+                .Where(d => d.StartsWith(root, StringComparison.OrdinalIgnoreCase)
+                    && d.Substring(root.Length).StartsWith("app-", StringComparison.OrdinalIgnoreCase))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (dirs.Count == 0)
+                return 0;
+            int closed = 0;
+            foreach (Process p in Process.GetProcesses())
+            {
+                try
+                {
+                    string exe = ImagePath(p);
+                    if (exe == null || !dirs.Any(d => exe.StartsWith(d, StringComparison.OrdinalIgnoreCase)))
+                        continue;
+                    logger.Log($"Closing {Path.GetFileName(exe)} (pid {p.Id}) of {c.DisplayName}", LogType.WARNING);
+                    p.Kill();
+                    p.WaitForExit(3000);
+                    closed++;
+                }
+                catch { }
+                finally
+                {
+                    p.Dispose();
+                }
+            }
+            return closed;
         }
 
         // ---------- launch ----------

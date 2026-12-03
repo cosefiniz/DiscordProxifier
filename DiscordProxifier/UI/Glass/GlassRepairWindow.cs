@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -75,19 +76,21 @@ namespace DiscordUnblocker.Glass
         }
 
         readonly AppController app;
+        readonly bool removal; // "Remove from Discord" uses the same window with its own texts
         readonly InsetGroup steps = new InsetGroup(16);
         readonly List<Row> rows = new List<Row>();
         readonly StackPanel summary;
-        readonly TextBlock summaryIcon, summaryText, intro, reportStatus;
+        readonly TextBlock summaryIcon, summaryText, summarySub, intro, reportStatus;
         readonly GlassButton report, close;
 
-        public GlassRepairWindow(AppController app) : base(400, false, L.T("repair.title"))
+        public GlassRepairWindow(AppController app, bool removal = false) : base(400, false, L.T(removal ? "remove.title" : "repair.title"))
         {
             this.app = app;
+            this.removal = removal;
             ShowInTaskbar = false;
             CloseOnEscape = true;
             var sp = new StackPanel { Margin = new Thickness(18, 0, 18, 18) };
-            intro = G.Text(L.T("repair.intro"), TextStyle.Subhead, GlassTheme.Secondary);
+            intro = G.Text(L.T(removal ? "remove.intro" : "repair.intro"), TextStyle.Subhead, GlassTheme.Secondary);
             intro.TextWrapping = TextWrapping.Wrap;
             intro.TextTrimming = TextTrimming.None;
             intro.Margin = new Thickness(2, 0, 2, 12);
@@ -105,6 +108,12 @@ namespace DiscordUnblocker.Glass
             summary.Children.Add(summaryIcon);
             summary.Children.Add(summaryText);
             sp.Children.Add(summary);
+            summarySub = G.Text("", TextStyle.Footnote, GlassTheme.Secondary);
+            summarySub.Margin = new Thickness(28, 4, 4, 0);
+            summarySub.TextWrapping = TextWrapping.Wrap;
+            summarySub.TextTrimming = TextTrimming.None;
+            summarySub.Visibility = Visibility.Collapsed;
+            sp.Children.Add(summarySub);
             reportStatus = G.Text("", TextStyle.Footnote, GlassTheme.Secondary);
             reportStatus.Margin = new Thickness(28, 4, 4, 0);
             reportStatus.TextWrapping = TextWrapping.Wrap;
@@ -140,6 +149,59 @@ namespace DiscordUnblocker.Glass
                 report.IsEnabled = true;
             };
             close.Click += Close;
+            Closing += (s, e) =>
+            {
+                // A run that is still changing files must finish first (its own Finish unlocks
+                // Close). Escape and the title-bar X come through here too.
+                if (Running && !GlassPreview.Active)
+                    e.Cancel = true;
+            };
+        }
+
+        // True from before the window is shown until the run has ended (Finish, or it threw).
+        // The title-bar X is dimmed meanwhile.
+        bool running;
+        public bool Running
+        {
+            get { return running; }
+            set
+            {
+                if (!Dispatcher.CheckAccess())
+                {
+                    Dispatcher.Invoke(new Action(() => Running = value));
+                    return;
+                }
+                running = value;
+                CloseButton.IsEnabled = !value;
+            }
+        }
+
+        // Runs the steps; whatever happens, the window ends up closable. An exception shows as
+        // an unfinished run with problems (and is logged) instead of a window stuck open.
+        public async Task RunGuarded(Func<IRepairView, Task> run)
+        {
+            Running = true;
+            try
+            {
+                await run(this);
+            }
+            catch (Exception ex)
+            {
+                app.Logger.Log((removal ? "Remove from Discord" : "Repair") + " stopped by an error: " + ex, LogType.ERROR);
+                try
+                {
+                    Finish(false);
+                }
+                catch { }
+            }
+            finally
+            {
+                Running = false;
+                if (!Dispatcher.CheckAccess())
+                    Dispatcher.Invoke(new Action(() => close.IsEnabled = true));
+                else
+                    close.IsEnabled = true;
+            }
         }
 
         void ShowReportStatus(string text)
@@ -226,6 +288,10 @@ namespace DiscordUnblocker.Glass
                     glyph = "\uE7BA"; // Warning
                     brush = GlassTheme.Warning;
                     break;
+                case RepairStatus.Info:
+                    glyph = "\uE946"; // Info: a neutral note, not a problem
+                    brush = GlassTheme.Secondary;
+                    break;
                 default:
                     glyph = "\uEB90"; // StatusErrorFull
                     brush = GlassTheme.Danger;
@@ -245,17 +311,49 @@ namespace DiscordUnblocker.Glass
             StatusLook(allGood ? 0 : 1, out glyph, out brush);
             summaryIcon.Text = glyph;
             summaryIcon.Foreground = brush;
-            G.SetText(summaryText, L.T(allGood ? "repair.summary.ok" : "repair.summary.issues"));
+            string prefix = removal ? "remove" : "repair";
+            G.SetText(summaryText, L.T(prefix + (allGood ? ".summary.ok" : ".summary.issues")));
             summary.Visibility = Visibility.Visible;
             summary.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, Motion.D(240)));
+            if (removal && allGood)
+            {
+                // What happens next: the folder can go; Launch would install the file again.
+                G.SetText(summarySub, L.T("remove.summary.sub"));
+                summarySub.Visibility = Visibility.Visible;
+                summarySub.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, Motion.D(240)));
+            }
             report.IsEnabled = true;
             close.IsEnabled = true;
+            Running = false;
             close.Focus();
         }
 
-        // Design check states: running, ok, issues.
+        // Design check states: running, ok, issues; removed, removefail, removeleft (Remove from
+        // Discord; removeleft adds the "not ours, left alone" row).
         public static Window CreatePreview(AppController app, string state)
         {
+            if (state == "removed" || state == "removefail" || state == "removeleft")
+            {
+                var rw = new GlassRepairWindow(app, true);
+                int r1 = rw.Step(L.T("remove.step.conn"));
+                int r2 = rw.Step(L.T("remove.step.dll"));
+                int rx = state == "removeleft" ? rw.Step(L.T("remove.step.leftalone")) : -1;
+                int r3 = rw.Step(L.T("remove.step.shortcuts"));
+                int r4 = rw.Step(L.T("remove.step.autostart"));
+                rw.Done(r1, 0, L.T("remove.conn.stopped"));
+                if (state == "removed")
+                    rw.Done(r2, 0, L.F("remove.dll.done", 2) + " · " + L.F("remove.dll.closed", "Discord"));
+                else if (state == "removeleft")
+                    rw.Done(r2, 0, L.F("remove.dll.done", 1));
+                else
+                    rw.Done(r2, 2, L.F("remove.fail.inuse", "Discord PTB") + " · " + L.T("remove.fail.restart"));
+                if (rx >= 0)
+                    rw.Done(rx, RepairStatus.Info, L.F("remove.leftalone.notours", "Discord", "app-1.0.9267") + " · " + L.F("remove.leftalone.notdiscord", "Discord (Tools)", "app-2.1.0"));
+                rw.Done(r3, 0, L.F("remove.shortcuts.done", 1));
+                rw.Done(r4, 0, L.T("remove.autostart.done"));
+                rw.Finish(state != "removefail");
+                return rw;
+            }
             var w = new GlassRepairWindow(app);
             int a = w.Step(L.T("repair.files"));
             int b = w.Step(L.T("repair.leftovers"));

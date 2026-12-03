@@ -20,13 +20,50 @@ namespace DiscordUnblocker
         public const string Repo = "DiscordProxifier";
         public const string Branch = "main";
 
-        public static bool Configured => Owner != "OWNER" || Environment.GetEnvironmentVariable("DISCORDPROXIFIER_MANIFEST") != null;
+        public static bool Configured => Owner != "OWNER" || TestManifest != null;
         public static string Raw(string path) => $"https://raw.githubusercontent.com/{Owner}/{Repo}/{Branch}/{path}";
-        // DISCORDPROXIFIER_MANIFEST points the app at another manifest (used to test self-updates
-        // against a local server); normal installs never set it.
-        public static string ManifestUrl =>
-            Environment.GetEnvironmentVariable("DISCORDPROXIFIER_MANIFEST") ?? Raw("dist/manifest.json");
+        public static string ManifestUrl => TestManifest ?? Raw("dist/manifest.json");
         public static string ReleasesPage => $"https://github.com/{Owner}/{Repo}/releases/latest";
+
+        // Test hook, Debug builds only: DISCORDPROXIFIER_MANIFEST points the app at another
+        // manifest (used to test self-updates against a local server). Release builds ignore it.
+        static string TestManifest
+        {
+            get
+            {
+#if DEBUG
+                return Environment.GetEnvironmentVariable("DISCORDPROXIFIER_MANIFEST");
+#else
+                return null;
+#endif
+            }
+        }
+
+        // True for an absolute https:// URL. Everything taken from the manifest and opened or
+        // downloaded must pass this.
+        public static bool IsHttpsUrl(string url)
+        {
+            Uri u;
+            return !string.IsNullOrWhiteSpace(url)
+                && Uri.TryCreate(url.Trim(), UriKind.Absolute, out u)
+                && u.Scheme == Uri.UriSchemeHttps
+                && !string.IsNullOrEmpty(u.Host);
+        }
+
+        // Download sources: https only. Debug builds also accept plain http to the local machine
+        // (the self-update test serves its manifest and files with a local http server).
+        public static bool IsAllowedDownloadUrl(string url)
+        {
+            if (IsHttpsUrl(url))
+                return true;
+#if DEBUG
+            Uri u;
+            if (!string.IsNullOrWhiteSpace(url) && Uri.TryCreate(url.Trim(), UriKind.Absolute, out u)
+                && u.Scheme == Uri.UriSchemeHttp && u.IsLoopback)
+                return true;
+#endif
+            return false;
+        }
     }
 
     public class ManifestFile
@@ -65,7 +102,7 @@ namespace DiscordUnblocker
         }
 
         // Keys in manifest.files, relative to Data\.
-        // gost.exe stays in the manifest only for 2.1/2.2.0 clients; this version doesn't use it.
+        // gost.exe (used until 2.2.0) is no longer published; old clients skip the missing entry.
         public static readonly string[] DataFiles = { "Tor.zip", "wgcf.exe", "wireproxy.exe", "x64/version.dll", "x86/version.dll", "bridges.json" };
 
         static HttpClient Client(TimeSpan timeout)
@@ -107,6 +144,11 @@ namespace DiscordUnblocker
         {
             if (f == null || (string.IsNullOrEmpty(f.Path) && string.IsNullOrEmpty(f.Url)) || string.IsNullOrEmpty(f.Sha256))
                 return false;
+            if (!UpdateSource.IsAllowedDownloadUrl(f.Source))
+            {
+                logger.Log($"{f.Path ?? "manifest entry"}: download address is not https; skipped", LogType.ERROR);
+                return false;
+            }
             string part = target + ".part";
             try
             {
@@ -250,15 +292,30 @@ namespace DiscordUnblocker
         // or differ (Tor.zip is skipped once Tor is unpacked; tor.exe itself is checked by running).
         public List<string> VerifyDataFiles(Manifest m)
         {
+            List<string> keptNewer;
+            return VerifyDataFiles(m, out keptNewer);
+        }
+
+        // keptNewer: the version.dll keys that differ from the manifest but are kept because the
+        // installed DLL ranks newer than the published one (a local build). They are not "bad",
+        // but they don't match either, so reports must not call them matching.
+        public List<string> VerifyDataFiles(Manifest m, out List<string> keptNewer)
+        {
             var bad = new List<string>();
+            keptNewer = new List<string>();
             foreach (string key in DataFiles)
             {
                 ManifestFile f = m.Get(key);
                 if (f == null && key == "bridges.json")
                     continue; // not published by older manifests
-                if (f != null && key.EndsWith("version.dll") && DllNewer(InstalledDllVersion, f.Version))
-                    continue; // a newer version.dll than the published one (a local build): keep it
                 string path = System.IO.Path.Combine(dataDir, key.Replace('/', '\\'));
+                if (f != null && key.EndsWith("version.dll") && File.Exists(path) && DllNewer(InstalledDllVersion, f.Version))
+                {
+                    // A newer version.dll than the published one (a local build): keep it.
+                    if (!Sha256(path).Equals(f.Sha256, StringComparison.OrdinalIgnoreCase))
+                        keptNewer.Add(key);
+                    continue;
+                }
                 if (key == "Tor.zip")
                 {
                     if (!File.Exists(System.IO.Path.Combine(dataDir, "Tor", "tor.exe")))
@@ -404,16 +461,26 @@ namespace DiscordUnblocker
         {
             try
             {
-                string pt = Path.Combine(TorDir, "PluggableTransports");
-                if (Directory.Exists(pt))
-                    Directory.Delete(pt, true);
-                Directory.CreateDirectory(TorDir);
                 using (ZipArchive zip = ZipFile.OpenRead(zipPath))
                 {
+                    // Every entry must land inside Data\Tor ("zip slip"); checked before anything
+                    // is deleted, so a bad archive leaves the installed Tor untouched.
+                    foreach (ZipArchiveEntry entry in zip.Entries)
+                        if (SafeExtractPath(TorDir, entry.FullName) == null)
+                        {
+                            logger.Log("Tor install failed: the archive contains a path outside the Tor folder", LogType.ERROR);
+                            return false;
+                        }
+                    string pt = Path.Combine(TorDir, "PluggableTransports");
+                    if (Directory.Exists(pt))
+                        Directory.Delete(pt, true);
+                    Directory.CreateDirectory(TorDir);
                     foreach (ZipArchiveEntry entry in zip.Entries)
                     {
-                        string dest = Path.Combine(TorDir, entry.FullName);
-                        if (entry.FullName.EndsWith("/"))
+                        string dest = SafeExtractPath(TorDir, entry.FullName);
+                        if (dest == null)
+                            throw new InvalidDataException("unsafe zip entry");
+                        if (entry.FullName.EndsWith("/") || entry.FullName.EndsWith("\\"))
                         {
                             Directory.CreateDirectory(dest);
                             continue;
@@ -442,6 +509,28 @@ namespace DiscordUnblocker
             {
                 logger.Log("Tor install failed: " + ex.Message, LogType.ERROR);
                 return false;
+            }
+        }
+
+        // Full destination path of a zip entry under 'root', or null when the entry would land
+        // outside it (".." segments, an absolute path, a drive letter, an NTFS stream name).
+        public static string SafeExtractPath(string root, string entryName)
+        {
+            if (string.IsNullOrEmpty(entryName))
+                return null;
+            try
+            {
+                string full = Path.GetFullPath(root).TrimEnd('\\', '/') + "\\";
+                string dest = Path.GetFullPath(Path.Combine(full, entryName));
+                if (!dest.StartsWith(full, StringComparison.OrdinalIgnoreCase))
+                    return null;
+                if (dest.IndexOf(':', full.Length) >= 0)
+                    return null;
+                return dest;
+            }
+            catch
+            {
+                return null; // invalid characters and the like
             }
         }
     }

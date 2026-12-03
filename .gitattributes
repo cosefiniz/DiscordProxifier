@@ -1,2 +1,6 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Files in dist/ are downloaded by the app and checked by SHA256 against the manifest:
+# they must be served byte-for-byte as hashed, so no line-ending conversion.
+dist/** -text

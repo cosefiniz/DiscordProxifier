@@ -79,14 +79,24 @@ $p = Read (Join-Path $r 'app-1.0.0\result.txt'); $c = Read (Join-Path $r 'app-1.
 Check 'no proxy: no HTTPS_PROXY, no flag, no copy' ($p.https_proxy -eq '(none)' -and -not ($c.cmd -like '*--proxy-server*') -and -not (Test-Path (Join-Path $r 'app-1.0.1\version.dll'))) "$($p.https_proxy) / $($c.cmd)"
 Check 'no proxy: real functions still work' ([int]$p.versize -gt 0) $p.versize
 
-# 6. proxy.ini fallback
+# 6. A proxy.ini next to the exe/DLL is ignored (no file-based side door): without
+#    --proxy-server the DLL hooks nothing, even when proxy.ini names a proxy.
 $r = Layout 'ini'
+Copy-Item $probe (Join-Path $r 'app-1.0.0\Discord.exe'); Copy-Item $probe (Join-Path $r 'app-1.0.1\Discord.exe')
+"[Config]`r`nProxy=127.0.0.1:42299" | Set-Content (Join-Path $r 'app-1.0.0\proxy.ini')
+& (Join-Path $r 'app-1.0.0\Discord.exe') "--spawn=$(Join-Path $r 'app-1.0.1\Discord.exe')" | Out-Null
+Start-Sleep 1
+$p = Read (Join-Path $r 'app-1.0.0\result.txt'); $c = Read (Join-Path $r 'app-1.0.1\result.txt')
+Check 'proxy.ini ignored: no HTTPS_PROXY, no flag, no copy' ($p.https_proxy -eq '(none)' -and $c.cmd -and -not ($c.cmd -like '*--proxy-server*') -and -not (Test-Path (Join-Path $r 'app-1.0.1\version.dll'))) "$($p.https_proxy) / $($c.cmd)"
+
+# 7. With proxy.ini present, the command line still decides
+$r = Layout 'ini-cmdline'
 Copy-Item $probe (Join-Path $r 'app-1.0.0\Discord.exe')
 "[Config]`r`nProxy=127.0.0.1:42299" | Set-Content (Join-Path $r 'app-1.0.0\proxy.ini')
-& (Join-Path $r 'app-1.0.0\Discord.exe') | Out-Null
+& (Join-Path $r 'app-1.0.0\Discord.exe') "--proxy-server=$proxy" | Out-Null
 Start-Sleep 1
 $p = Read (Join-Path $r 'app-1.0.0\result.txt')
-Check 'proxy.ini fallback (scheme added)' ($p.https_proxy -eq 'http://127.0.0.1:42299') $p.https_proxy
+Check 'proxy.ini present: command-line proxy is used, not the file' ($p.https_proxy -eq $proxy) $p.https_proxy
 
 $results | Where-Object { $_.name -notlike 'real environment*' } | ForEach-Object { "{0} {1}  [{2}]" -f $(if ($_.ok) { 'PASS' } else { 'FAIL' }), $_.name, $_.detail }
 "RESULT ($Arch) pass=$(($results | ? { $_.ok -and $_.name -notlike 'real environment*' }).Count) fail=$(($results | ? { -not $_.ok }).Count)"

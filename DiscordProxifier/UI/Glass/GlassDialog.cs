@@ -262,6 +262,8 @@ namespace DiscordUnblocker.Glass
 
         public static Window CreatePreview(AppController app, string state)
         {
+            if (state == "remove")
+                return new GlassAlert(L.T("remove.confirm.title"), L.T("remove.confirm.body"), L.T("remove.confirm.ok"), L.T("btn.cancel"));
             if (state == "long")
                 return new GlassAlert(L.T("warp.consent.title"), L.T("warp.consent.body"), L.T("btn.ok"), L.T("btn.cancel"));
             return new GlassAlert(L.T("look.confirm.title"), L.T("look.confirm"), L.T("look.confirm.ok"), L.T("btn.cancel"));

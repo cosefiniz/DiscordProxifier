@@ -18,6 +18,10 @@ namespace DiscordUnblocker
         public string SelectedClient { get; set; } // DiscordClient.Key
         public string[] CustomClientRoots { get; set; } = new string[0];
 
+        // The "Before you start" notice the user acknowledged (AppController.NoticeVersion);
+        // 0 = never. Raising NoticeVersion shows a changed notice once more.
+        public int NoticeSeen { get; set; }
+
         // Look: "glass" (Liquid Glass, WPF) or "classic" (the 2.x WinForms windows).
         public string Appearance { get; set; } = "glass";
         // Liquid Glass background tone: "light" (first start), "mixed" or "dark".

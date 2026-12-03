@@ -350,9 +350,19 @@ namespace DiscordUnblocker.Glass
             route.SetIndex(ProxyModes.Index(app.Mode), animate && IsLoaded);
         }
 
-        public bool Confirm(string title, string body)
+        public bool Confirm(string title, string body, string okText = null)
         {
-            return GlassDialog.Confirm(OwnerWindow(), title, body);
+            return GlassDialog.Confirm(OwnerWindow(), title, body, okText);
+        }
+
+        public bool ShowNotice()
+        {
+            var w = new GlassNoticeWindow();
+            // Owned by the main window when it is shown: a short-lived window that happens to
+            // be active (Logs) would take the notice with it when it closes.
+            w.Place(IsVisible ? this : OwnerWindow());
+            w.ShowDialog();
+            return w.Acknowledged;
         }
 
         public string PickFolder(string description, string startPath)
@@ -367,20 +377,20 @@ namespace DiscordUnblocker.Glass
             w.ShowDialog();
         }
 
-        public async Task ShowRepairAsync(Func<IRepairView, Task> run)
+        public async Task ShowRepairAsync(Func<IRepairView, Task> run, bool removal = false)
         {
-            var w = new GlassRepairWindow(app);
+            var w = new GlassRepairWindow(app, removal);
             SetOwner(w, OwnerWindow()); // Settings may be open: the repair window goes over it
-            bool started = false;
-            w.ContentRendered += async (s, e) =>
+            Task running = null;
+            w.Running = true; // no closing (X, Esc, Alt+F4) until the run has ended
+            w.ContentRendered += (s, e) =>
             {
-                if (started)
-                    return;
-                started = true;
-                await run(w);
+                if (running == null)
+                    running = w.RunGuarded(run);
             };
             w.ShowDialog();
-            await Task.CompletedTask;
+            if (running != null)
+                await running; // only if the dialog ended early (app shutdown)
         }
 
         public void ShowLogs()

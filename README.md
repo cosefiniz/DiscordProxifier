@@ -38,6 +38,26 @@ With **Pick the fastest working route** on (default), the app tries Direct, then
 
 **Görünüm (v3).** Uygulama **Liquid Glass** stilini kullanır: yavaşça hareket eden bir arka plan üzerinde yarı saydam cam paneller. **Ayarlar → Görünüm**'den arka plan tonunu seçebilirsiniz (**Açık**, **Karışık** veya **Koyu**; hemen değişir) ya da 2.x'teki **Klasik** görünüme dönebilirsiniz (uygulama yeniden başlar). Ek bir şey kurmanız gerekmez. Arka plan yalnızca pencereyi kullanırken hareket eder; uygulama boştayken ya da tepsideyken işlemci harcamaz. Windows'ta saydamlık efektleri kapalıysa cam düz renge döner.
 
+## Good to know
+
+The app shows these points once when you first start it.
+
+- **It doesn't hide who you are.** It only gets Discord past a block; it is not an anonymity tool. On the **Direct** route your IP address isn't hidden at all.
+- **Calls connect directly.** Voice, video and screen share never go through the proxy.
+- **Discord may ask you to verify.** On **Tor**, and sometimes on **WARP**, Discord can find the login unusual, ask for phone or e-mail verification, or lock the account for a while.
+- **A small file in Discord's folder.** `version.dll` lets Discord's updater use the proxy. Discord doesn't endorse this, and antivirus software may warn about it (see below). Remove it any time: **Settings → Troubleshooting → Remove from Discord**.
+- **The local proxy has no password.** It listens only on this computer (`127.0.0.1`), so other programs on the same PC could use it while the app is connected.
+
+## Bilmeniz gerekenler
+
+Uygulama bunları ilk açılışta bir kez gösterir.
+
+- **Kimliğinizi gizlemez.** Yalnızca Discord'un engeli aşmasını sağlar; bir anonimlik aracı değildir. **Doğrudan** yolunda IP adresiniz hiç gizlenmez.
+- **Aramalar doğrudan bağlanır.** Ses, görüntü ve ekran paylaşımı hiçbir zaman proxy'den geçmez.
+- **Discord doğrulama isteyebilir.** **Tor**'da, bazen de **WARP**'ta Discord girişi olağandışı bulabilir; telefon ya da e-posta doğrulaması isteyebilir veya hesabı bir süre kilitleyebilir.
+- **Discord klasöründe küçük bir dosya.** `version.dll`, Discord'un güncelleyicisinin proxy'yi kullanmasını sağlar. Discord bunu onaylamaz; antivirüs programları uyarı verebilir (aşağıya bakın). İstediğiniz zaman kaldırabilirsiniz: **Ayarlar → Sorun giderme → Discord'dan kaldır**.
+- **Yerel proxy'nin parolası yoktur.** Yalnızca bu bilgisayarda (`127.0.0.1`) dinler; uygulama bağlıyken aynı bilgisayardaki başka programlar da onu kullanabilir.
+
 ## If Windows Security or your antivirus blocks it
 
 **Why it happens.** To make Discord's built-in updater use the proxy, the app places a small `version.dll` into Discord's folder, and Discord loads it at startup (DLL hijacking with [Microsoft Detours](https://github.com/microsoft/Detours) hooks; since v4 our own, built from the source in `native/version-proxy`). Malware uses the same technique, so antivirus software may flag or quarantine `DiscordProxifier.exe`, the files in `Data\`, or `version.dll` inside Discord's folder. The exe is also unsigned, so SmartScreen may warn on first launch.
@@ -96,6 +116,28 @@ Exe dijital olarak imzalı olmadığı için SmartScreen de ilk açılışta uya
 4. **Yanlış alarmı bildirin**; düzeltilirse herkes için çözülür: [Microsoft dosya gönderimi](https://www.microsoft.com/en-us/wdsi/filesubmission) ("Incorrectly detected as malware" seçeneği).
 
 Antivirüsünüzü kapatmayın; yalnızca bu klasörü dışlamak yeterli. Uygulamayı kullanmayı bıraktığınızda dışlamayı kaldırın.
+
+## Uninstall
+
+1. In the app: **Settings → Troubleshooting → Remove from Discord**. It disconnects, closes Discord if it is running, deletes `version.dll` from every Discord `app-*` folder, puts Discord shortcuts back to normal and turns off starting with Windows.
+2. Close the app (tray icon → Exit) and delete its folder.
+3. Remove the antivirus exclusion if you added one.
+
+**If the app folder is already deleted**, do it by hand:
+- Close Discord and delete `version.dll` from `%LOCALAPPDATA%\Discord\app-*` (every `app-*` folder; also `DiscordPTB` / `DiscordCanary` if you use them). Discord itself doesn't ship a `version.dll` there.
+- Task Manager → **Startup** → disable the app's entry (once the exe is gone it may show only as "Program"). To remove it completely, delete the value `Discord Unblocker Made By Srp` under `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run` in Registry Editor.
+- Remove the antivirus exclusion.
+
+## Kaldırma
+
+1. Uygulamada: **Ayarlar → Sorun giderme → Discord'dan kaldır**. Bağlantıyı keser, açıksa Discord'u kapatır, tüm Discord `app-*` klasörlerinden `version.dll`'yi siler, Discord kısayollarını eski haline getirir ve Windows ile başlatmayı kapatır.
+2. Uygulamayı kapatın (tepsi simgesi → Çıkış) ve klasörünü silin.
+3. Eklediyseniz antivirüs dışlamasını kaldırın.
+
+**Uygulama klasörü zaten silindiyse** elle yapın:
+- Discord'u kapatın ve `%LOCALAPPDATA%\Discord\app-*` klasörlerinin hepsinden `version.dll`'yi silin (kullanıyorsanız `DiscordPTB` / `DiscordCanary` için de). Discord'un kendisi oraya `version.dll` koymaz.
+- Görev Yöneticisi → **Başlangıç** → uygulamanın kaydını devre dışı bırakın (exe silindiyse yalnızca "Program" olarak görünebilir). Tamamen kaldırmak için Kayıt Defteri Düzenleyicisi'nde `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run` altındaki `Discord Unblocker Made By Srp` değerini silin.
+- Antivirüs dışlamasını kaldırın.
 
 ## Updates
 

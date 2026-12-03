@@ -4,8 +4,8 @@
 // This DLL, placed there by Discord Proxifier:
 //   1. Forwards the 17 real version.dll functions to %SystemRoot%\System32\version.dll
 //      (exports.def + stubs), so nothing that uses them notices a difference.
-//   2. Reads the proxy from this process's command line (--proxy-server=...) or, failing that,
-//      from proxy.ini next to the DLL ([Config] Proxy=...). Without a proxy it does nothing else.
+//   2. Reads the proxy from this process's command line (--proxy-server=...) only; no file next to
+//      the DLL (such as proxy.ini) is read. Without it the DLL installs no hooks and does nothing else.
 //   3. Hooks GetEnvironmentVariableW: when HTTP_PROXY / HTTPS_PROXY are not set, the proxy is
 //      returned. Discord's updater (updater.node) only honours these variables; without them it
 //      hangs on "Checking for updates". The real environment block is not changed, so programs
@@ -119,15 +119,12 @@ static std::wstring ProxyFromCommandLine(const wchar_t* cmd)
     return v;
 }
 
+// Only the command line counts. There is deliberately no file-based fallback (the original
+// discord-proxy DLL read .\proxy.ini): anything able to write into Discord's folder could
+// otherwise redirect Discord through a proxy of its choosing.
 static std::wstring FindProxy()
 {
-    std::wstring v = ProxyFromCommandLine(GetCommandLineW());
-    if (!v.empty())
-        return v;
-    std::wstring ini = DirOf(g_self) + L"\\proxy.ini";
-    wchar_t buf[512] = {};
-    GetPrivateProfileStringW(L"Config", L"Proxy", L"", buf, 512, ini.c_str());
-    return buf;
+    return ProxyFromCommandLine(GetCommandLineW());
 }
 
 // ---------------------------------------------------------------- GetEnvironmentVariableW

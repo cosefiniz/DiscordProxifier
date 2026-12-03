@@ -55,11 +55,12 @@ namespace DiscordUnblocker
         readonly ThemedTextBox endpoint, bridges, httpPort, socksPort;
         readonly FlatButton done, openFolder, makeShortcut;
         readonly TextLine hUpdates, lTor, sTor, lApp, sApp, hTrouble, sTrouble;
-        readonly FlatButton bTor, bApp, bRepair, bReport;
+        readonly FlatButton bTor, bApp, bRepair, bReport, bRemove;
 
         // Provided by MainWindow.
         public Func<Task> Repair;
         public Func<Task<string>> Report;
+        public Func<Task> Remove;
 
         // Provided by MainWindow; they return a short status line for the Updates section.
         public Func<string> TorVersion;
@@ -110,7 +111,11 @@ namespace DiscordUnblocker
             };
             Controls.Add(notify);
             notifySound = Toggle(cfg.NotificationSound, v => cfg.NotificationSound = v);
-            startup = Toggle(cfg.OpenAtStartup, v => cfg.OpenAtStartup = v);
+            startup = Toggle(cfg.OpenAtStartup, v =>
+            {
+                cfg.OpenAtStartup = v;
+                AppSetup.SetAutoStart(v, logger); // now, not when the window closes (that re-check is a no-op)
+            });
             launchAfter = Toggle(cfg.LaunchDiscordAfterConnect, v => cfg.LaunchDiscordAfterConnect = v);
             shortcuts = Toggle(cfg.AutoUpdateProxified, v => cfg.AutoUpdateProxified = v);
             makeShortcut = new FlatButton { Glyph = Theme.Glyph.Link, Font = Theme.Small, Height = Theme.S(30) };
@@ -135,6 +140,9 @@ namespace DiscordUnblocker
             Controls.Add(endpoint);
             hintEndpoint = Muted(true);
             endpointError = Error();
+            // A stored value WARP would ignore shows as invalid right away (as in the glass look).
+            if (!string.IsNullOrWhiteSpace(cfg.WarpEndpoint) && !WarpBackend.IsValidEndpoint(cfg.WarpEndpoint.Trim()))
+                endpointError.Text = L.T("settings.endpoint.invalid");
 
             hTor = Header();
             torAuto = Toggle(cfg.TorAutoBridges, v => cfg.TorAutoBridges = v);
@@ -180,8 +188,28 @@ namespace DiscordUnblocker
                 sTrouble.Text = await Report();
                 bReport.Enabled = true;
             };
+            bRemove = new FlatButton { Glyph = "" /* Delete */, Font = Theme.Small, Height = Theme.S(30) };
+            bRemove.Click += async (s, e) =>
+            {
+                if (Remove == null)
+                    return;
+                bRemove.Enabled = false;
+                try
+                {
+                    await Remove();
+                }
+                finally
+                {
+                    bRemove.Enabled = true;
+                }
+                // Removal turned these off; show it here too (setting the same value again is harmless).
+                startup.Checked = cfg.OpenAtStartup;
+                launchAfter.Checked = cfg.LaunchDiscordAfterConnect;
+                shortcuts.Checked = cfg.AutoUpdateProxified;
+            };
             Controls.Add(bRepair);
             Controls.Add(bReport);
+            Controls.Add(bRemove);
 
             hAdvanced = Header();
             lHttp = Muted();
@@ -274,9 +302,8 @@ namespace DiscordUnblocker
         void SaveEndpoint()
         {
             string v = endpoint.Box.Text.Trim();
-            int colon = v.LastIndexOf(':');
-            int port;
-            bool ok = v.Length == 0 || (colon > 0 && int.TryParse(v.Substring(colon + 1), out port) && port > 0 && port <= 65535);
+            // Same rule as WARP itself: anything IsValidEndpoint rejects would be ignored.
+            bool ok = v.Length == 0 || WarpBackend.IsValidEndpoint(v);
             endpointError.Text = ok ? "" : L.T("settings.endpoint.invalid");
             if (ok)
             {
@@ -338,6 +365,7 @@ namespace DiscordUnblocker
             sTrouble.Text = L.T("settings.trouble.hint");
             bRepair.Text = L.T("settings.repair");
             bReport.Text = L.T("settings.report");
+            bRemove.Text = L.T("settings.remove");
             hAdvanced.Text = L.T("settings.advanced");
             lHttp.Text = L.T("settings.port.http");
             lSocks.Text = L.T("settings.port.socks");
@@ -411,8 +439,17 @@ namespace DiscordUnblocker
             y += Theme.S(6);
             bRepair.Width = bRepair.PreferredWidth();
             bReport.Width = bReport.PreferredWidth();
+            bRemove.Width = bRemove.PreferredWidth();
             bRepair.Location = new Point(x, y);
             bReport.Location = new Point(bRepair.Right + Theme.S(8), y);
+            // Three in a row when they fit; otherwise Remove goes on its own line.
+            if (bReport.Right + Theme.S(8) + bRemove.Width <= x + inner)
+                bRemove.Location = new Point(bReport.Right + Theme.S(8), y);
+            else
+            {
+                y += Theme.S(36);
+                bRemove.Location = new Point(x, y);
+            }
             y += Theme.S(36);
             place(sTrouble, Theme.S(34));
             int leftBottom = y;

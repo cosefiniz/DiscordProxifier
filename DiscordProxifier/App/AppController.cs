@@ -53,10 +53,13 @@ namespace DiscordUnblocker
         void RefreshStatus();
         void RefreshClient();
         void ModeChanged(bool animate);  // the selected route changed (auto route, fallback, tray)
-        bool Confirm(string title, string body);
+        bool Confirm(string title, string body, string okText = null);
         string PickFolder(string description, string startPath);
         void ShowSettings(string focus); // modal
-        Task ShowRepairAsync(Func<IRepairView, Task> run); // modal; run starts once it is shown
+        // Modal; run starts once it is shown and the window can't be closed until it has ended
+        // (Finish, or the run threw). Returns after both. removal: the "Remove from Discord" texts.
+        Task ShowRepairAsync(Func<IRepairView, Task> run, bool removal = false);
+        bool ShowNotice();               // modal "Before you start"; true = "I understand"
         void ShowLogs();
         void ShowWindow();
         void HideWindow();
@@ -66,8 +69,14 @@ namespace DiscordUnblocker
     public interface IRepairView
     {
         int Step(string title);
-        void Done(int index, int status, string detail); // 0 ok, 1 warning, 2 failed
+        void Done(int index, int status, string detail); // RepairStatus
         void Finish(bool allGood);
+    }
+
+    public static class RepairStatus
+    {
+        public const int Ok = 0, Warning = 1, Failed = 2;
+        public const int Info = 3; // neutral note (e.g. "not ours, left alone"); not a problem
     }
 
     // The app's behaviour, independent of how it looks: connecting, the automatic route,
@@ -182,6 +191,9 @@ namespace DiscordUnblocker
 
             // Connect right away with the last used mode; nothing below waits on the network first.
             List<string> missing = await AppSetup.PrepareLocalDataAsync(Logger);
+            // Over the window while connecting; with --tray: when first shown. Called before the
+            // connection starts, so the automatic Discord launch is already held when it finishes.
+            MaybeShowNotice(true);
             Task connecting = Config.AutoConnect && missing.Count == 0 ? Connect() : null;
             Logger.Log($"Startup ready in {clock.ElapsedMilliseconds} ms");
             if (JustUpdated)
@@ -245,6 +257,104 @@ namespace DiscordUnblocker
             view.ShowWindow();
             if (DateTime.Now - lastUpdateCheck > TimeSpan.FromHours(1) && lastUpdateCheck != DateTime.MinValue)
                 nextUpdateCheck = DateTime.Now; // Tick picks it up
+            MaybeShowNotice();
+        }
+
+        // ---------------- "Before you start" notice ----------------
+
+        // Version of the notice text. Raise it when the text changes so everyone sees it once more.
+        public const int NoticeVersion = 1;
+        bool noticeAsked;
+
+        // Shows the notice once per run until the user presses "I understand" (closing it is not
+        // an acknowledgement: it comes back on the next start). Only over a window the user can
+        // see, so a --tray start waits for the first ShowFromTray. Posted, so it never holds up
+        // Init or the connection, which is already starting underneath.
+        //
+        // holdLaunch (only from Init, i.e. a start with the window shown): the connection starts
+        // as usual, but "launch Discord after connecting" waits until the notice is closed, so
+        // Discord's window doesn't cover it and version.dll isn't installed before it is read.
+        // Every way the notice ends (button, X, Esc, Alt+F4, owner closed, an exception, not
+        // shown at all) releases the hold; see ReleaseLaunch.
+        void MaybeShowNotice(bool holdLaunch = false)
+        {
+            if (!initialized || exiting || noticeAsked || Config.NoticeSeen >= NoticeVersion || !view.IsShownToUser)
+                return;
+            noticeAsked = true;
+            if (holdLaunch && !StartedHidden)
+            {
+                launchHeld = true;
+                Logger.Log("Auto-launch waits for the first-run notice");
+            }
+            SendOrPostCallback show = _ =>
+            {
+                try
+                {
+                    if (exiting || !view.IsShownToUser)
+                    {
+                        noticeAsked = false;
+                        return;
+                    }
+                    bool ok = view.ShowNotice();
+                    Logger.Log(ok ? "Notice acknowledged" : "Notice closed without acknowledging; it shows again next start");
+                    if (ok && !exiting)
+                    {
+                        Config.NoticeSeen = NoticeVersion;
+                        Config.Save();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logger.Log("Could not show the notice: " + ex.Message, LogType.WARNING);
+                }
+                finally
+                {
+                    ReleaseLaunch();
+                }
+            };
+            if (ui != null)
+                ui.Post(show, null);
+            else
+                show(null);
+        }
+
+        // The automatic Discord launch is held while the first-run notice is open (launchHeld);
+        // a connection that came up in the meantime only sets launchDeferred.
+        bool launchHeld;
+        bool launchDeferred;
+
+        // The notice is gone: launch once if a connection finished while it was open and is
+        // still up. Otherwise nothing is owed here: a connection still starting (or a later
+        // reconnect) launches Discord itself in Connect, now that nothing holds it.
+        void ReleaseLaunch()
+        {
+            if (!launchHeld)
+                return;
+            launchHeld = false;
+            bool due = launchDeferred;
+            launchDeferred = false;
+            if (!due)
+            {
+                Logger.Log("Auto-launch released");
+                return;
+            }
+            if (exiting || removing || !Config.LaunchDiscordAfterConnect || Selected == null)
+            {
+                Logger.Log("Auto-launch released; not launching (turned off or no Discord install)");
+                return;
+            }
+            if (!Proxy.IsRunning || Proxy.IsStarting)
+            {
+                Logger.Log("Auto-launch released; Discord starts with the next connection");
+                return;
+            }
+            if (ClientState == ClientState.RunningWithProxy)
+            {
+                Logger.Log("Auto-launch released; Discord already runs through the proxy");
+                return;
+            }
+            Logger.Log("Auto-launch released: starting Discord");
+            _ = LaunchSelected();
         }
 
         // Switches between the Liquid Glass and the classic look: saves it and restarts the app.
@@ -422,20 +532,41 @@ namespace DiscordUnblocker
             OpenUrl(UpdateSource.ReleasesPage);
         }
 
+        // Opens only absolute https:// links (the address can come from the update manifest);
+        // anything else opens the Releases page instead.
         public static void OpenUrl(string url)
         {
+            if (!UpdateSource.IsHttpsUrl(url))
+                url = UpdateSource.ReleasesPage;
             try
             {
-                Process.Start(url);
+                Process.Start(url.Trim());
             }
             catch { }
         }
 
         // ---------------- repair and report ----------------
 
-        public Task OpenRepair()
+        // Set while a Repair or Remove window is open (they share IRepairView and both change
+        // Discord's files), so a second run can't start alongside the first.
+        bool repairWindowOpen;
+
+        public async Task OpenRepair()
         {
-            return view.ShowRepairAsync(RunRepairAsync);
+            if (repairWindowOpen)
+            {
+                Logger.Log("Repair not started: a repair or removal is already running", LogType.WARNING);
+                return;
+            }
+            repairWindowOpen = true;
+            try
+            {
+                await view.ShowRepairAsync(RunRepairAsync);
+            }
+            finally
+            {
+                repairWindowOpen = false;
+            }
         }
 
         // Checks and fixes files, leftovers, Discord and the connection, showing each step live.
@@ -460,10 +591,15 @@ namespace DiscordUnblocker
             }
             else
             {
-                List<string> bad = await Task.Run(() => Updater.VerifyDataFiles(m));
+                List<string> kept = null;
+                List<string> bad = await Task.Run(() => Updater.VerifyDataFiles(m, out kept));
+                // A newer local version.dll is kept on purpose: not a problem (status stays OK),
+                // but the line must not claim that every file matches.
+                string keptNote = kept.Count == 0 ? null
+                    : L.F("repair.files.kept", Updater.InstalledDllVersion, m.Get(kept[0])?.Version ?? "?");
                 if (bad.Count == 0)
                 {
-                    done(s1, 0, L.T("repair.files.ok"));
+                    done(s1, 0, keptNote == null ? L.T("repair.files.ok") : keptNote + " · " + L.T("repair.files.okother"));
                 }
                 else
                 {
@@ -479,9 +615,10 @@ namespace DiscordUnblocker
                         if (!ok)
                             failed.Add(key);
                     }
-                    done(s1, failed.Count == 0 ? 0 : 2, failed.Count == 0
+                    done(s1, failed.Count == 0 ? 0 : 2, (failed.Count == 0
                         ? L.F("repair.files.fixed", bad.Count)
-                        : L.F("repair.files.failed", string.Join(", ", failed)));
+                        : L.F("repair.files.failed", string.Join(", ", failed)))
+                        + (keptNote != null ? " · " + keptNote : ""));
                 }
             }
 
@@ -565,6 +702,143 @@ namespace DiscordUnblocker
                 Logger.Log("Could not create the report: " + ex.Message, LogType.ERROR);
                 return L.T("update.failed");
             }
+        }
+
+        // ---------------- remove from Discord ----------------
+
+        // Set while removing: the client poll must not copy version.dll back in the meantime.
+        volatile bool removing;
+
+        // Settings → Troubleshooting → Remove from Discord. Undoes what the app changed outside
+        // its own folder: version.dll in every app-* folder of every known install, proxied
+        // Discord shortcuts and the Windows startup entry. Shown step by step like Repair.
+        // Afterwards nothing puts the DLL back by itself (see PrepareNewAppFolder); Launch and
+        // Repair install it again.
+        public async Task RemoveFromDiscord()
+        {
+            if (repairWindowOpen)
+            {
+                Logger.Log("Remove from Discord not started: a repair or removal is already running", LogType.WARNING);
+                return;
+            }
+            repairWindowOpen = true;
+            try
+            {
+                if (!view.Confirm(L.T("remove.confirm.title"), L.T("remove.confirm.body"), L.T("remove.confirm.ok")))
+                    return;
+                await view.ShowRepairAsync(RunRemovalAsync, true);
+            }
+            finally
+            {
+                repairWindowOpen = false;
+            }
+        }
+
+        async Task RunRemovalAsync(IRepairView w)
+        {
+            bool allGood = true;
+            Action<int, int, string> done = (i, status, detail) =>
+            {
+                if (status != 0)
+                    allGood = false;
+                w.Done(i, status, detail);
+            };
+            Logger.Log("Remove from Discord started");
+            removing = true;
+            try
+            {
+                // 1. The connection: stopped like the Disconnect button, so neither the watchdog nor
+                //    "launch Discord after connecting" starts Discord (and the DLL) again.
+                int s1 = w.Step(L.T("remove.step.conn"));
+                bool wasConnected = Proxy.IsRunning || Proxy.IsStarting;
+                lastConnectFailed = false;
+                nextHealthCheck = DateTime.MaxValue;
+                pendingCheck = DateTime.MaxValue;
+                if (wasConnected)
+                    await Proxy.StopAsync();
+                view.RefreshStatus();
+                done(s1, 0, L.T(wasConnected ? "remove.conn.stopped" : "remove.conn.none"));
+
+                // Settings that would rewrite shortcuts or relaunch Discord go off before the rescan.
+                Config.OpenAtStartup = false;
+                Config.LaunchDiscordAfterConnect = false;
+                Config.AutoUpdateProxified = false;
+                Config.Save();
+
+                // A client poll may be copying right now; let it finish first.
+                for (int i = 0; i < 50 && polling; i++)
+                    await Task.Delay(100);
+
+                // 2. version.dll in every install.
+                int s2 = w.Step(L.T("remove.step.dll"));
+                Rescan();
+                List<DiscordClient> clients = Clients.ToList();
+                var r = new RemovalResult();
+                await Task.Run(() => Discord.RemoveDlls(clients, r));
+                if (r.DllFailures.Count > 0)
+                    // A leftover of ours in an older app-* folder: this run won't copy it back
+                    // (DiscordClients skips the install until Launch/Repair), but after an app
+                    // restart it counts as "install uses the DLL" again. Say so.
+                    done(s2, 2, Failures(r.DllFailures) + " · " + L.T("remove.fail.restart"));
+                else if (r.DllsRemoved.Count == 0)
+                    done(s2, 0, L.T(clients.Count == 0 ? "remove.dll.noclient" : "remove.dll.none"));
+                else
+                    done(s2, 0, L.F("remove.dll.done", r.DllsRemoved.Count)
+                        + (r.ClosedClients.Count > 0 ? " · " + L.F("remove.dll.closed", string.Join(", ", r.ClosedClients)) : ""));
+                if (r.LeftAlone.Count > 0)
+                {
+                    // Information, not a failure: doesn't change the summary.
+                    int sx = w.Step(L.T("remove.step.leftalone"));
+                    w.Done(sx, RepairStatus.Info, LeftAlone(r.LeftAlone));
+                }
+
+                // 3. Shortcuts that start Discord through the proxy.
+                int s3 = w.Step(L.T("remove.step.shortcuts"));
+                Discord.RestoreShortcuts(clients, DiscordClients.StartMenuShortcuts(), r); // WshShell COM, on the UI (STA) thread like the other shortcut code
+                if (r.ShortcutFailures.Count > 0)
+                    done(s3, 2, Failures(r.ShortcutFailures));
+                else
+                    done(s3, 0, r.ShortcutsRestored.Count == 0 ? L.T("remove.shortcuts.none") : L.F("remove.shortcuts.done", r.ShortcutsRestored.Count));
+
+                // 4. Start with Windows.
+                int s4 = w.Step(L.T("remove.step.autostart"));
+                string err;
+                AppSetup.RunValueResult run = AppSetup.RemoveAutoStart(Logger, out err);
+                if (run == AppSetup.RunValueResult.Failed)
+                    done(s4, 2, L.F("remove.autostart.failed", err));
+                else
+                    done(s4, 0, L.T(run == AppSetup.RunValueResult.Removed ? "remove.autostart.done" : "remove.autostart.none"));
+            }
+            finally
+            {
+                removing = false;
+            }
+            view.RefreshClient();
+            PollClient();
+            Logger.Log("Remove from Discord finished" + (allGood ? "" : " with problems"));
+            w.Finish(allGood);
+        }
+
+        // One line for a step's detail: what couldn't be removed and why.
+        static string Failures(List<RemovalFailure> list)
+        {
+            return string.Join(" · ", list.Select(f =>
+            {
+                string name = f.Client ?? System.IO.Path.GetFileName(f.Path);
+                return f.Reason == RemovalFailReason.InUse
+                    ? L.F("remove.fail.inuse", name)
+                    : L.F("remove.fail.other", name, f.Message);
+            }));
+        }
+
+        // One line for the "not ours, left alone" row: install and app-* folder of each file.
+        static string LeftAlone(List<RemovalFailure> list)
+        {
+            return string.Join(" · ", list.Select(f =>
+            {
+                string folder = System.IO.Path.GetFileName(System.IO.Path.GetDirectoryName(f.Path) ?? "");
+                return L.F(f.Reason == RemovalFailReason.NotDiscordFolder ? "remove.leftalone.notdiscord" : "remove.leftalone.notours", f.Client ?? folder, folder);
+            }));
         }
 
         // ---------------- watchdog ----------------
@@ -908,7 +1182,16 @@ namespace DiscordUnblocker
             bool ok = await start;
             AfterStart(ok, false, reconnectReason);
             if (ok && Config.LaunchDiscordAfterConnect && Selected != null && ClientState != ClientState.RunningWithProxy)
+            {
+                if (launchHeld)
+                {
+                    if (!launchDeferred)
+                        Logger.Log("Auto-launch held until the first-run notice is closed");
+                    launchDeferred = true;
+                    return;
+                }
                 await LaunchSelected();
+            }
         }
 
         // The user picked a route (the switch or the tray).
@@ -1172,7 +1455,8 @@ namespace DiscordUnblocker
             string port = Config.GostPort;
             Task.Run(() =>
             {
-                Discord.PrepareNewAppFolder(c);
+                if (!removing)
+                    Discord.PrepareNewAppFolder(c);
                 return Discord.GetState(c, port);
             }).ContinueWith(t =>
             {
@@ -1201,6 +1485,7 @@ namespace DiscordUnblocker
                 if (!Proxy.IsRunning)
                     return;
             }
+            launchDeferred = false; // launching now (e.g. from the tray while the notice is open): nothing owed later
             Launching = true;
             view.RefreshClient();
             DiscordClient c = Selected;
@@ -1227,9 +1512,13 @@ namespace DiscordUnblocker
             Configuration before = Config.Clone();
             view.ShowSettings(focus);
 
+            // The toggle already applied it; this only catches a change made another way
+            // (SetAutoStart writes or deletes the value only when it differs).
             if (Config.OpenAtStartup != before.OpenAtStartup)
                 AppSetup.SetAutoStart(Config.OpenAtStartup, Logger);
-            if (Config.GostPort != before.GostPort && Config.AutoUpdateProxified)
+            // Port changed, or "keep proxied shortcuts updated" just turned on (it used to wait
+            // for the next rescan).
+            if ((Config.GostPort != before.GostPort || !before.AutoUpdateProxified) && Config.AutoUpdateProxified)
                 Discord.FixProxifiedShortcuts(Clients, Config.GostPort);
             if (Config.NetworkDiffers(before) && (Proxy.IsRunning || Proxy.IsStarting))
             {

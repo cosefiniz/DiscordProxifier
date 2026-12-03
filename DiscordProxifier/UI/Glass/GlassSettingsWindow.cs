@@ -51,7 +51,8 @@ namespace DiscordUnblocker.Glass
 
         // controls
         LiquidSegments language, style, notifyMode;
-        GlassButton makeShortcut, torCheck, appCheck, repair, report, logs, folder;
+        GlassButton makeShortcut, torCheck, appCheck, repair, report, remove, logs, folder;
+        LiquidToggle startupToggle, launchAfterToggle, shortcutsToggle;
         GlassField endpoint, bridges, httpPort, socksPort;
         TextBlock endpointNote, portNote, torTitle, appTitle, torStatus, appStatus, reportSub;
         GlassSpinner torSpin, appSpin;
@@ -209,9 +210,14 @@ namespace DiscordUnblocker.Glass
             g.AddRow(Label("settings.language", null), language);
 
             g = Group(page);
-            ToggleRow(g, "settings.startup", null, cfg.OpenAtStartup, v => cfg.OpenAtStartup = v);
-            ToggleRow(g, "settings.launchafter", null, cfg.LaunchDiscordAfterConnect, v => cfg.LaunchDiscordAfterConnect = v);
-            ToggleRow(g, "settings.shortcuts", "settings.shortcuts.sub", cfg.AutoUpdateProxified, v => cfg.AutoUpdateProxified = v);
+            startupToggle = ToggleRow(g, "settings.startup", null, cfg.OpenAtStartup, v =>
+            {
+                cfg.OpenAtStartup = v;
+                if (!preview)
+                    AppSetup.SetAutoStart(v, app.Logger); // now, not when the window closes (that re-check is a no-op)
+            });
+            launchAfterToggle = ToggleRow(g, "settings.launchafter", null, cfg.LaunchDiscordAfterConnect, v => cfg.LaunchDiscordAfterConnect = v);
+            shortcutsToggle = ToggleRow(g, "settings.shortcuts", "settings.shortcuts.sub", cfg.AutoUpdateProxified, v => cfg.AutoUpdateProxified = v);
 
             g = Group(page);
             makeShortcut = SmallButton("btn.create", Glyph.Link);
@@ -440,6 +446,29 @@ namespace DiscordUnblocker.Glass
             };
             g.AddRow(reportLabel, report, 58);
 
+            // Undo everything outside the app folder (before deleting the app).
+            g = Group(page);
+            remove = SmallButton("settings.remove.btn", "\uE74D"); // Delete
+            remove.Click += async () =>
+            {
+                if (preview)
+                    return;
+                remove.IsEnabled = false;
+                try
+                {
+                    await app.RemoveFromDiscord();
+                }
+                finally
+                {
+                    remove.IsEnabled = true;
+                }
+                // Removal turned these off; show it here too.
+                startupToggle.SetOn(cfg.OpenAtStartup, true);
+                launchAfterToggle.SetOn(cfg.LaunchDiscordAfterConnect, true);
+                shortcutsToggle.SetOn(cfg.AutoUpdateProxified, true);
+            };
+            g.AddRow(Label("settings.remove", "settings.remove.sub"), remove, 58);
+
             g = Group(page);
             logs = SmallButton("btn.open", "\uE8FD"); // BulletedList
             logs.Click += () =>
@@ -541,7 +570,7 @@ namespace DiscordUnblocker.Glass
             return sp;
         }
 
-        void ToggleRow(InsetGroup g, string key, string subKey, bool value, Action<bool> set)
+        LiquidToggle ToggleRow(InsetGroup g, string key, string subKey, bool value, Action<bool> set)
         {
             var t = new LiquidToggle(value);
             t.Toggled += v =>
@@ -550,6 +579,7 @@ namespace DiscordUnblocker.Glass
                 Save();
             };
             g.AddRow(Label(key, subKey), t, subKey == null ? 46 : 56);
+            return t;
         }
 
         GlassButton SmallButton(string key, string glyph)
@@ -642,13 +672,12 @@ namespace DiscordUnblocker.Glass
             note.Foreground = error ? GlassTheme.Danger : GlassTheme.Tertiary;
         }
 
-        // Same rule as the classic window: empty, or host:port with a valid port.
+        // Same rule as the classic window and as WARP itself: empty, or a host:port that
+        // WarpBackend.IsValidEndpoint accepts (anything else would be ignored when connecting).
         void CheckEndpoint(bool save)
         {
             string v = endpoint.Text.Trim();
-            int colon = v.LastIndexOf(':');
-            int port;
-            bool ok = v.Length == 0 || (colon > 0 && int.TryParse(v.Substring(colon + 1), out port) && port > 0 && port <= 65535);
+            bool ok = v.Length == 0 || WarpBackend.IsValidEndpoint(v);
             endpoint.Invalid = !ok;
             SetNote(endpointNote, L.T(ok ? "settings.endpoint.hint" : "settings.endpoint.invalid"), !ok);
             if (ok && save)

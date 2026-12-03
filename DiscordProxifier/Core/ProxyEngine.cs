@@ -45,9 +45,15 @@ namespace DiscordUnblocker
             return m.ToString();
         }
 
+        // The route's name in the UI language. Logs use LogName: they stay English.
         public static string Display(ProxyMode m)
         {
             return m == ProxyMode.Warp ? "WARP" : m == ProxyMode.Direct ? L.T("mode.direct") : "Tor";
+        }
+
+        public static string LogName(ProxyMode m)
+        {
+            return m == ProxyMode.Warp ? "WARP" : m == ProxyMode.Direct ? "Direct" : "Tor";
         }
 
         // What to suggest when a route fails: the next one that works differently.
@@ -407,6 +413,40 @@ namespace DiscordUnblocker
             return result.ToArray();
         }
 
+        // A bridge line goes into torrc as "Bridge <line>", so it must stay one line: tabs become
+        // spaces, any other control character (CR, LF, NUL, ...) rejects the line. Returns the
+        // trimmed line, or null when it can't be used.
+        public static string CleanBridgeLine(string line)
+        {
+            if (line == null)
+                return null;
+            string l = line.Replace('\t', ' ').Trim();
+            if (l.Length == 0 || l.Length > 4096)
+                return null;
+            foreach (char ch in l)
+                if (char.IsControl(ch) || ch == (char)0x2028 || ch == (char)0x2029)
+                    return null;
+            return l;
+        }
+
+        // Keeps the usable lines; skipped ones are logged by count only (never their content).
+        string[] SafeBridgeLines(IEnumerable<string> lines, string source)
+        {
+            var ok = new List<string>();
+            int bad = 0;
+            foreach (string raw in lines)
+            {
+                string l = CleanBridgeLine(raw);
+                if (l == null)
+                    bad++;
+                else
+                    ok.Add(l);
+            }
+            if (bad > 0)
+                logger.Log($"Tor: skipped {bad} invalid line(s) in {source} (control characters or empty)", LogType.WARNING);
+            return ok.ToArray();
+        }
+
         // Tor Expert Bundle 13.x shipped snowflake-client.exe and webtunnel-client.exe separately;
         // 14.x+ folds both into lyrebird.exe. Pick whatever exists under Data\Tor\PluggableTransports.
         static IEnumerable<string> TransportPluginLines(string torDir)
@@ -476,8 +516,14 @@ namespace DiscordUnblocker
         public override async Task StartAsync(int socksPort, Configuration cfg, CancellationToken ct)
         {
             var plan = new List<Attempt>();
-            string[] own = ParseBridges(cfg.TorBridges);
+            string[] own = SafeBridgeLines(ParseBridges(cfg.TorBridges), "your bridge list");
             Dictionary<string, string[]> builtin = own.Length == 0 && cfg.TorAutoBridges ? LoadBuiltinBridges(dataDir) : new Dictionary<string, string[]>();
+            foreach (string kind in builtin.Keys.ToList())
+            {
+                builtin[kind] = SafeBridgeLines(builtin[kind], "the built-in " + kind + " bridges");
+                if (builtin[kind].Length == 0)
+                    builtin.Remove(kind);
+            }
             if (own.Length > 0)
                 plan.Add(new Attempt { Kind = "custom", Bridges = own, Total = TimeSpan.FromSeconds(240), Stall = TimeSpan.Zero });
             else if (builtin.Count == 0)
@@ -509,13 +555,15 @@ namespace DiscordUnblocker
             {
                 Attempt a = plan[i];
                 ct.ThrowIfCancellationRequested();
+#if DEBUG
                 if (a.Kind == null && plan.Count > 1 && Environment.GetEnvironmentVariable("DISCORDPROXIFIER_TOR_BLOCK_DIRECT") == "1")
                 {
-                    // Test hook: behave as if this network blocked Tor without bridges.
+                    // Test hook (Debug builds only): behave as if this network blocked Tor without bridges.
                     logger.Log("Tor: test mode, skipping the attempt without bridges", LogType.WARNING);
                     last = new ProxyFailure("DP-201", null, "test: Tor without bridges blocked");
                     continue;
                 }
+#endif
                 try
                 {
                     await RunAttemptAsync(a, socksPort, cfg, ct);
@@ -567,7 +615,11 @@ namespace DiscordUnblocker
                 foreach (string line in TransportPluginLines(torDir))
                     torrc.AppendLine(line);
                 foreach (string b in bridges)
-                    torrc.AppendLine("Bridge " + b);
+                {
+                    string clean = CleanBridgeLine(b); // already filtered in StartAsync; checked again here
+                    if (clean != null)
+                        torrc.AppendLine("Bridge " + clean);
+                }
                 logger.Log(bridgeKind == null ? $"Tor: using {bridges.Length} bridge(s)" : $"Tor: trying the built-in {bridgeKind} bridges ({bridges.Length})");
             }
             File.WriteAllText(Path.Combine(torDir, "torrc"), torrc.ToString());
@@ -684,10 +736,21 @@ namespace DiscordUnblocker
             // The default endpoint (engage.cloudflareclient.com:2408) is blocked by some ISPs;
             // an override such as 162.159.192.1:2408 or another WARP port can get around that.
             // The user's own override wins; otherwise one the scan found earlier.
-            string endpoint = !string.IsNullOrWhiteSpace(cfg.WarpEndpoint) ? cfg.WarpEndpoint.Trim()
-                : !string.IsNullOrWhiteSpace(cfg.WarpAutoEndpoint) ? cfg.WarpAutoEndpoint.Trim() : null;
+            string own = !string.IsNullOrWhiteSpace(cfg.WarpEndpoint) ? cfg.WarpEndpoint.Trim() : null;
+            string auto = !string.IsNullOrWhiteSpace(cfg.WarpAutoEndpoint) ? cfg.WarpAutoEndpoint.Trim() : null;
+            if (own != null && !IsValidEndpoint(own))
+            {
+                logger.Log("WARP: the custom endpoint in the settings is not a valid host:port; ignored", LogType.WARNING);
+                own = null;
+            }
+            if (auto != null && !IsValidEndpoint(auto))
+            {
+                logger.Log("WARP: the remembered scan endpoint is not a valid host:port; ignored", LogType.WARNING);
+                auto = null;
+            }
+            string endpoint = own ?? auto;
             if (endpoint != null)
-                logger.Log($"WARP: endpoint {(endpoint == cfg.WarpAutoEndpoint ? "found by scan" : "override")} {endpoint}");
+                logger.Log(own == null ? $"WARP: endpoint found by scan {endpoint}" : "WARP: using the custom endpoint from the settings");
             await LaunchWithEndpointAsync(socksPort, endpoint, ct);
         }
 
@@ -696,13 +759,23 @@ namespace DiscordUnblocker
         async Task LaunchWithEndpointAsync(int socksPort, string endpoint, CancellationToken ct)
         {
             string profile = File.ReadAllText(ProfileFile);
+            if (endpoint != null && !IsValidEndpoint(endpoint))
+            {
+                logger.Log("WARP: endpoint override is not a valid host:port; using the profile's own", LogType.WARNING);
+                endpoint = null;
+            }
+#if DEBUG
             string effective = endpoint ?? DefaultEndpoint(profile);
-            // Test hook: endpoints listed here behave as if this network blocked them.
+            // Test hook (Debug builds only): endpoints listed here behave as if this network blocked them.
             string blocked = Environment.GetEnvironmentVariable("DISCORDPROXIFIER_WARP_BLOCK");
             if (!string.IsNullOrEmpty(blocked) && effective != null && blocked.Split(',').Any(x => x.Trim().Equals(effective, StringComparison.OrdinalIgnoreCase)))
                 endpoint = "192.0.2.1:" + effective.Substring(effective.LastIndexOf(':') + 1);
+#endif
             if (endpoint != null)
-                profile = Regex.Replace(profile, @"^\s*Endpoint\s*=.*$", "Endpoint = " + endpoint, RegexOptions.Multiline);
+            {
+                string value = endpoint;
+                profile = Regex.Replace(profile, @"^\s*Endpoint\s*=.*$", m => "Endpoint = " + value, RegexOptions.Multiline);
+            }
             File.WriteAllText(ActiveProfileFile, profile);
 
             File.WriteAllText(
@@ -719,6 +792,37 @@ namespace DiscordUnblocker
             // the manager's end-to-end probe decides whether WARP actually works.
             if (!await WaitForPortAsync(socksPort, TimeSpan.FromSeconds(10), ct))
                 throw new ProxyFailure("DP-303", null, "wireproxy did not start listening");
+        }
+
+        // host:port for wireproxy's Endpoint line: a DNS name, an IPv4 address or a bracketed
+        // IPv6 address, then a port 1-65535. Nothing else (no spaces, control characters, '$').
+        static readonly Regex EndpointRx = new Regex(
+            @"^(?:(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?|\[[0-9A-Fa-f:.]{2,45}\]):([0-9]{1,5})\z",
+            RegexOptions.CultureInvariant);
+
+        public static bool IsValidEndpoint(string endpoint)
+        {
+            if (string.IsNullOrEmpty(endpoint) || endpoint.Length > 260)
+                return false;
+            Match m = EndpointRx.Match(endpoint);
+            int port;
+            if (!m.Success || !int.TryParse(m.Groups[1].Value, out port) || port < 1 || port > 65535)
+                return false;
+            if (endpoint.StartsWith("["))
+            {
+                System.Net.IPAddress ip;
+                return System.Net.IPAddress.TryParse(endpoint.Substring(1, endpoint.IndexOf(']') - 1), out ip)
+                    && ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6;
+            }
+            return true;
+        }
+
+        // The user's own endpoint from the settings, only when it is one Start would use.
+        // An invalid value is ignored there, so it must not count as "has its own endpoint"
+        // anywhere else either (e.g. the endpoint scan).
+        public static bool HasValidOwnEndpoint(Configuration cfg)
+        {
+            return cfg != null && !string.IsNullOrWhiteSpace(cfg.WarpEndpoint) && IsValidEndpoint(cfg.WarpEndpoint.Trim());
         }
 
         static string DefaultEndpoint(string profile)
@@ -1047,7 +1151,7 @@ namespace DiscordUnblocker
             {
                 LastError = null;
                 IsStarting = true;
-                logger.Log($"Switching mode to {ProxyModes.Display(mode)}");
+                logger.Log($"Switching mode to {ProxyModes.LogName(mode)}");
                 backend?.Stop();
                 backend = null;
                 return await StartBackendAsync(mode, cfg, ct);
@@ -1090,23 +1194,25 @@ namespace DiscordUnblocker
             if (cfg.AutoRoute)
             {
                 List<ProxyMode> order = AutoOrder(mode, cfg);
-                var tried = new List<string>();
+                var tried = new List<string>();    // UI language: the DP-700 card
+                var triedLog = new List<string>(); // English: the log (Fail logs the message)
                 foreach (ProxyMode m in order)
                 {
                     try
                     {
-                        logger.Log($"Auto route: trying {ProxyModes.ToConfig(m)}");
+                        logger.Log($"Auto route: trying {ProxyModes.LogName(m)}");
                         progress = L.F("progress.auto", ProxyModes.Display(m));
                         await TryBackendAsync(m, cfg, ct);
                         return true;
                     }
                     catch (ProxyFailure f)
                     {
-                        logger.Log($"Auto route: {ProxyModes.ToConfig(m)} failed ({f.Code})", LogType.WARNING);
+                        logger.Log($"Auto route: {ProxyModes.LogName(m)} failed ({f.Code})", LogType.WARNING);
                         tried.Add($"{ProxyModes.Display(m)} {f.Code}");
+                        triedLog.Add($"{ProxyModes.LogName(m)} {f.Code}");
                     }
                 }
-                throw new ProxyFailure("DP-700", string.Join(", ", tried), "No route works: " + string.Join(", ", tried));
+                throw new ProxyFailure("DP-700", string.Join(", ", tried), "No route works: " + string.Join(", ", triedLog));
             }
             try
             {
@@ -1148,7 +1254,7 @@ namespace DiscordUnblocker
                         r = await probe();
                     }
                 }
-                else if (!r.Ok && warp != null && !warp.HandshakeSeen && cfg.WarpAutoScan && string.IsNullOrWhiteSpace(cfg.WarpEndpoint))
+                else if (!r.Ok && warp != null && !warp.HandshakeSeen && cfg.WarpAutoScan && !WarpBackend.HasValidOwnEndpoint(cfg))
                 {
                     // No WireGuard handshake at all: this network probably blocks the endpoint.
                     // Look for another address/port Cloudflare serves WARP on.
@@ -1186,7 +1292,7 @@ namespace DiscordUnblocker
                     throw ClassifyProbeFailure(r, backend);
 
                 LastLatencyMs = r.Ms;
-                logger.Log($"Proxy is up in {ProxyModes.Display(mode)} mode");
+                logger.Log($"Proxy is up in {ProxyModes.LogName(mode)} mode");
             }
             catch
             {

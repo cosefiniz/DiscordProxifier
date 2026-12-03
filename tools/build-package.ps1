@@ -1,5 +1,6 @@
 # Builds the Release exe and packs the distributable zip into out/:
-#   DiscordProxifier-v<version>/DiscordProxifier.exe (+ .config), LICENSE, Data/<files from dist>
+#   DiscordProxifier-v<version>/DiscordProxifier.exe (+ .config), LICENSE, THIRD-PARTY-NOTICES.txt,
+#   Data/<files from dist>
 # Personal files (Config.json, Data/Warp) are never included. Upload the zip to a GitHub Release.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -20,7 +21,7 @@ if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory (Join-Path $stage 'Data') -Force | Out-Null
 
 Copy-Item (Join-Path $bin 'DiscordProxifier.exe'), (Join-Path $bin 'DiscordProxifier.exe.config') $stage
-Copy-Item (Join-Path $root 'LICENSE') $stage
+Copy-Item (Join-Path $root 'LICENSE'), (Join-Path $root 'THIRD-PARTY-NOTICES.txt') $stage
 foreach ($f in 'Tor.zip', 'wgcf.exe', 'wireproxy.exe', 'DllVer', 'x64\version.dll', 'x86\version.dll', 'bridges.json') {
     $dst = Join-Path $stage "Data\$f"
     New-Item -ItemType Directory (Split-Path $dst) -Force | Out-Null

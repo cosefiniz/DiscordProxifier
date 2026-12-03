@@ -86,6 +86,42 @@ namespace DiscordUnblocker
             }
         }
 
+        public enum RunValueResult
+        {
+            Removed,
+            NotSet,
+            Failed
+        }
+
+        // Remove from Discord: deletes the "start with Windows" value.
+        public static RunValueResult RemoveAutoStart(Logger logger, out string error)
+        {
+            return RemoveRunValue(RunKey, RunName, logger, out error);
+        }
+
+        // Separate so it can be tried on a throwaway key/value without touching the real one.
+        public static RunValueResult RemoveRunValue(string keyPath, string valueName, Logger logger, out string error)
+        {
+            error = null;
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(keyPath, true))
+                {
+                    if (key == null || key.GetValue(valueName) == null)
+                        return RunValueResult.NotSet;
+                    key.DeleteValue(valueName, false);
+                    logger.Log("Removed the Windows startup entry");
+                    return RunValueResult.Removed;
+                }
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                logger.Log("Could not remove the Windows startup entry: " + ex.Message, LogType.ERROR);
+                return RunValueResult.Failed;
+            }
+        }
+
         // Desktop and Start menu shortcuts to this exe; the icon comes from the exe (uwu_discord logo).
         public static bool CreateAppShortcuts(Logger logger)
         {
