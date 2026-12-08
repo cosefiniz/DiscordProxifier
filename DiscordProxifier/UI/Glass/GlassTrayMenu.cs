@@ -34,7 +34,11 @@ namespace DiscordUnblocker.Glass
             var m = new GlassTrayMenu(app);
             open = m;
             m.Place(x, y);
+            m.anchorX = x;
+            m.anchorY = y;
             m.Show();
+            m.FitToScreen();
+            m.SizeChanged += (s, e) => m.FitToScreen();
             m.Activate();
             SetForegroundWindow(new WindowInteropHelper(m).Handle);
         }
@@ -223,6 +227,56 @@ namespace DiscordUnblocker.Glass
             Top = top;
             card.RenderTransformOrigin = new Point(px - left > Width / 2 ? 1 : 0, py - top > h / 2 ? 1 : 0);
         }
+
+        // Place() works in WPF units before the window exists, from a display scale and a measured
+        // height. On some screens that guess is off and the menu opened past the screen edge.
+        // Here the window exists: its real size and the monitor's work area are both read in
+        // screen pixels from Windows, so no scale is involved, and the menu is moved if needed.
+        int anchorX, anchorY;
+
+        void FitToScreen()
+        {
+            try
+            {
+                IntPtr hwnd = new WindowInteropHelper(this).Handle;
+                RECT r;
+                if (hwnd == IntPtr.Zero || !GetWindowRect(hwnd, out r))
+                    return;
+                int w = r.Right - r.Left, h = r.Bottom - r.Top;
+                var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+                if (w <= 0 || h <= 0 || !GetMonitorInfo(MonitorFromPoint(new POINT { X = anchorX, Y = anchorY }, 2 /* nearest */), ref mi))
+                    return;
+                RECT wa = mi.rcWork;
+                int sh = (int)Math.Round(Shadow * w / Width); // the transparent shadow margin, in pixels
+                int left = anchorX - w + sh;                  // right edge of the card at the pointer
+                int top = anchorY - h + sh;                   // bottom of the card at the pointer
+                if (left < wa.Left - sh)
+                    left = anchorX - sh;
+                if (top < wa.Top - sh)
+                    top = anchorY - sh;
+                left = Math.Max(wa.Left - sh, Math.Min(left, wa.Right - w + sh));
+                top = Math.Max(wa.Top - sh, Math.Min(top, wa.Bottom - h + sh));
+                if (left != r.Left || top != r.Top)
+                    SetWindowPos(hwnd, IntPtr.Zero, left, top, 0, 0, 0x0001 | 0x0004 | 0x0010); // no size, no z-order, no activate
+                card.RenderTransformOrigin = new Point(anchorX - left > w / 2 ? 1 : 0, anchorY - top > h / 2 ? 1 : 0);
+            }
+            catch { }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct POINT { public int X, Y; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct RECT { public int Left, Top, Right, Bottom; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct MONITORINFO { public int cbSize; public RECT rcMonitor, rcWork; public int dwFlags; }
+        [DllImport("user32.dll")]
+        static extern bool GetWindowRect(IntPtr h, out RECT r);
+        [DllImport("user32.dll")]
+        static extern IntPtr MonitorFromPoint(POINT p, int flags);
+        [DllImport("user32.dll")]
+        static extern bool GetMonitorInfo(IntPtr mon, ref MONITORINFO mi);
+        [DllImport("user32.dll")]
+        static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, int flags);
 
         void PlayOpen()
         {
