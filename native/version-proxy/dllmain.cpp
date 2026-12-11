@@ -10,12 +10,17 @@
 //      returned. Discord's updater (updater.node) only honours these variables; without them it
 //      hangs on "Checking for updates". The real environment block is not changed, so programs
 //      Discord starts (a browser, for example) don't inherit a proxy setting.
+//   3b. Hooks the registry reads of the Windows system proxy (Internet Settings: ProxyEnable,
+//      ProxyServer) and answers them with the proxy. Discord 1.0.9273+ (December 2026) reads only
+//      that, not HTTP(S)_PROXY. Only this process sees the answer; the registry is not changed.
 //   4. Hooks CreateProcessW: when Discord restarts itself (Discord, PTB, Canary, Development) the
 //      proxy flag is added again (Squirrel's Update.exe gets it as --a=--proxy-server=...), and
 //      this DLL copies itself into a new app-* folder after a Discord update.
 // Hooks use Microsoft Detours (MIT, ../third_party/detours).
 
 #include <windows.h>
+#include <cstdarg>
+#include <cstdio>
 #include <string>
 #include <vector>
 #include "../third_party/detours/detours.h"
@@ -145,6 +150,191 @@ static DWORD WINAPI Hook_GetEnvironmentVariableW(LPCWSTR name, LPWSTR buffer, DW
     return need - 1;
 }
 
+// ---------------------------------------------------------------- system proxy (Internet Settings)
+//
+// Since Discord 1.0.9273 (December 2026) the updater ignores HTTP(S)_PROXY and reads only the
+// Windows system proxy: HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings
+// (ProxyEnable / ProxyServer). Inside this process those reads are answered with our proxy;
+// the real registry is not touched, so other programs (browsers) don't see it.
+
+static const wchar_t kInternetSettings[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+static std::wstring g_proxyHostPort;   // 127.0.0.1:42212 (IE "ProxyServer" form, no scheme)
+static SRWLOCK g_keysLock = SRWLOCK_INIT;
+static std::vector<HKEY> g_keys;       // open handles to the Internet Settings key
+
+#ifdef DP_REGLOG
+// Test builds only: logs what the process asks about the system proxy.
+static void RegLog(const wchar_t* fmt, ...)
+{
+    wchar_t path[MAX_PATH];
+    if (!GetTempPathW(MAX_PATH, path))
+        return;
+    wcscat_s(path, L"dp-version-reg.log");
+    wchar_t line[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnwprintf_s(line, _TRUNCATE, fmt, ap);
+    va_end(ap);
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path, L"a, ccs=UTF-8") == 0 && f)
+    {
+        fwprintf(f, L"[%lu] %s\n", GetCurrentProcessId(), line);
+        fclose(f);
+    }
+}
+#define REGLOG(...) RegLog(__VA_ARGS__)
+#else
+#define REGLOG(...) ((void)0)
+#endif
+
+static bool IsInternetSettingsPath(LPCWSTR sub)
+{
+    if (!sub)
+        return false;
+    size_t n = wcslen(kInternetSettings);
+    if (_wcsnicmp(sub, kInternetSettings, n) != 0)
+        return false;
+    return sub[n] == 0 || (sub[n] == L'\\' && sub[n + 1] == 0);
+}
+
+static bool IsTrackedKey(HKEY k)
+{
+    AcquireSRWLockShared(&g_keysLock);
+    bool found = false;
+    for (HKEY h : g_keys)
+        if (h == k)
+        {
+            found = true;
+            break;
+        }
+    ReleaseSRWLockShared(&g_keysLock);
+    return found;
+}
+
+// The value we answer for a name under Internet Settings; false = leave it to the registry.
+// AutoConfigURL / AutoDetect are reported as absent so no PAC script overrides the proxy.
+static bool FakeValue(LPCWSTR name, DWORD& type, std::vector<BYTE>& data, bool& absent)
+{
+    absent = false;
+    if (!name)
+        return false;
+    if (_wcsicmp(name, L"ProxyEnable") == 0)
+    {
+        DWORD one = 1;
+        type = REG_DWORD;
+        data.assign((BYTE*)&one, (BYTE*)&one + sizeof one);
+        return true;
+    }
+    if (_wcsicmp(name, L"ProxyServer") == 0)
+    {
+        type = REG_SZ;
+        const BYTE* p = (const BYTE*)g_proxyHostPort.c_str();
+        data.assign(p, p + (g_proxyHostPort.size() + 1) * sizeof(wchar_t));
+        return true;
+    }
+    if (_wcsicmp(name, L"AutoConfigURL") == 0 || _wcsicmp(name, L"AutoDetect") == 0)
+    {
+        absent = true;
+        return true;
+    }
+    return false;
+}
+
+// Copies a fake value following the registry contract (size query / ERROR_MORE_DATA).
+static LSTATUS PutValue(DWORD type, const std::vector<BYTE>& data, LPDWORD outType, PVOID out, LPDWORD cb)
+{
+    if (outType)
+        *outType = type;
+    DWORD need = (DWORD)data.size();
+    if (!out)
+    {
+        if (cb)
+            *cb = need;
+        return ERROR_SUCCESS;
+    }
+    if (!cb)
+        return ERROR_INVALID_PARAMETER;
+    if (*cb < need)
+    {
+        *cb = need;
+        return ERROR_MORE_DATA;
+    }
+    memcpy(out, data.data(), need);
+    *cb = need;
+    return ERROR_SUCCESS;
+}
+
+static LSTATUS(WINAPI* Real_RegOpenKeyExW)(HKEY, LPCWSTR, DWORD, REGSAM, PHKEY) = RegOpenKeyExW;
+static LSTATUS(WINAPI* Real_RegCloseKey)(HKEY) = RegCloseKey;
+static LSTATUS(WINAPI* Real_RegGetValueW)(HKEY, LPCWSTR, LPCWSTR, DWORD, LPDWORD, PVOID, LPDWORD) = RegGetValueW;
+static LSTATUS(WINAPI* Real_RegQueryValueExW)(HKEY, LPCWSTR, LPDWORD, LPDWORD, LPBYTE, LPDWORD) = RegQueryValueExW;
+
+static LSTATUS WINAPI Hook_RegOpenKeyExW(HKEY key, LPCWSTR sub, DWORD options, REGSAM sam, PHKEY result)
+{
+    LSTATUS r = Real_RegOpenKeyExW(key, sub, options, sam, result);
+    if (r == ERROR_SUCCESS && result && key == HKEY_CURRENT_USER && IsInternetSettingsPath(sub))
+    {
+        AcquireSRWLockExclusive(&g_keysLock);
+        g_keys.push_back(*result);
+        ReleaseSRWLockExclusive(&g_keysLock);
+        REGLOG(L"RegOpenKeyExW HKCU\\%s -> %p", sub, *result);
+    }
+    return r;
+}
+
+static LSTATUS WINAPI Hook_RegCloseKey(HKEY key)
+{
+    AcquireSRWLockExclusive(&g_keysLock);
+    for (size_t i = 0; i < g_keys.size(); i++)
+        if (g_keys[i] == key)
+        {
+            g_keys.erase(g_keys.begin() + i);
+            break;
+        }
+    ReleaseSRWLockExclusive(&g_keysLock);
+    return Real_RegCloseKey(key);
+}
+
+static LSTATUS WINAPI Hook_RegGetValueW(HKEY key, LPCWSTR sub, LPCWSTR value, DWORD flags, LPDWORD type, PVOID data, LPDWORD cb)
+{
+    bool ours = (sub == nullptr || *sub == 0) ? IsTrackedKey(key) : (key == HKEY_CURRENT_USER && IsInternetSettingsPath(sub));
+    DWORD t = 0;
+    std::vector<BYTE> v;
+    bool absent = false;
+    if (ours && FakeValue(value, t, v, absent))
+    {
+        REGLOG(L"RegGetValueW %s flags=%08lx -> %s", value, flags, absent ? L"absent" : L"answered");
+        if (absent)
+            return ERROR_FILE_NOT_FOUND;
+        DWORD bit = t == REG_DWORD ? RRF_RT_REG_DWORD : RRF_RT_REG_SZ;
+        if ((flags & RRF_RT_ANY) != RRF_RT_ANY && (flags & bit) == 0)
+            return ERROR_UNSUPPORTED_TYPE;
+        return PutValue(t, v, type, data, cb);
+    }
+    if (ours)
+        REGLOG(L"RegGetValueW %s flags=%08lx -> passed through", value ? value : L"(default)", flags);
+    return Real_RegGetValueW(key, sub, value, flags, type, data, cb);
+}
+
+static LSTATUS WINAPI Hook_RegQueryValueExW(HKEY key, LPCWSTR value, LPDWORD reserved, LPDWORD type, LPBYTE data, LPDWORD cb)
+{
+    if (IsTrackedKey(key))
+    {
+        DWORD t = 0;
+        std::vector<BYTE> v;
+        bool absent = false;
+        if (FakeValue(value, t, v, absent))
+        {
+            REGLOG(L"RegQueryValueExW %s -> %s", value, absent ? L"absent" : L"answered");
+            if (absent)
+                return ERROR_FILE_NOT_FOUND;
+            return PutValue(t, v, type, data, cb);
+        }
+        REGLOG(L"RegQueryValueExW %s -> passed through", value ? value : L"(default)");
+    }
+    return Real_RegQueryValueExW(key, value, reserved, type, data, cb);
+}
+
 // ---------------------------------------------------------------- CreateProcessW
 
 static BOOL(WINAPI* Real_CreateProcessW)(LPCWSTR, LPWSTR, LPSECURITY_ATTRIBUTES, LPSECURITY_ATTRIBUTES, BOOL, DWORD,
@@ -235,11 +425,20 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         if (g_proxy.empty())
             return TRUE; // not started through Discord Proxifier: behave like the real version.dll
         g_proxyUrl = ContainsI(g_proxy, L"://") ? g_proxy : L"http://" + g_proxy;
+        size_t scheme = g_proxy.find(L"://");
+        g_proxyHostPort = scheme == std::wstring::npos ? g_proxy : g_proxy.substr(scheme + 3);
+        while (!g_proxyHostPort.empty() && g_proxyHostPort.back() == L'/')
+            g_proxyHostPort.pop_back();
         DetourTransactionBegin();
         DetourUpdateThread(GetCurrentThread());
         DetourAttach(&(PVOID&)Real_GetEnvironmentVariableW, Hook_GetEnvironmentVariableW);
         DetourAttach(&(PVOID&)Real_CreateProcessW, Hook_CreateProcessW);
+        DetourAttach(&(PVOID&)Real_RegOpenKeyExW, Hook_RegOpenKeyExW);
+        DetourAttach(&(PVOID&)Real_RegCloseKey, Hook_RegCloseKey);
+        DetourAttach(&(PVOID&)Real_RegGetValueW, Hook_RegGetValueW);
+        DetourAttach(&(PVOID&)Real_RegQueryValueExW, Hook_RegQueryValueExW);
         g_hooked = DetourTransactionCommit() == NO_ERROR;
+        REGLOG(L"hooks %s, proxy %s", g_hooked ? L"installed" : L"FAILED", g_proxyHostPort.c_str());
     }
     else if (reason == DLL_PROCESS_DETACH && g_hooked && reserved == nullptr)
     {
@@ -248,6 +447,10 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         DetourUpdateThread(GetCurrentThread());
         DetourDetach(&(PVOID&)Real_GetEnvironmentVariableW, Hook_GetEnvironmentVariableW);
         DetourDetach(&(PVOID&)Real_CreateProcessW, Hook_CreateProcessW);
+        DetourDetach(&(PVOID&)Real_RegOpenKeyExW, Hook_RegOpenKeyExW);
+        DetourDetach(&(PVOID&)Real_RegCloseKey, Hook_RegCloseKey);
+        DetourDetach(&(PVOID&)Real_RegGetValueW, Hook_RegGetValueW);
+        DetourDetach(&(PVOID&)Real_RegQueryValueExW, Hook_RegQueryValueExW);
         DetourTransactionCommit();
     }
     return TRUE;

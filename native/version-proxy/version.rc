@@ -2,8 +2,8 @@
 #include <winver.h>
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION     1,0,1,0
-PRODUCTVERSION  1,0,1,0
+FILEVERSION     1,0,2,0
+PRODUCTVERSION  1,0,2,0
 FILEFLAGSMASK   0x3fL
 FILEFLAGS       0x0L
 FILEOS          VOS_NT_WINDOWS32
@@ -16,12 +16,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "Discord Proxifier (github.com/cosefiniz/DiscordProxifier)"
             VALUE "FileDescription",  "Discord Proxifier proxy module for the Discord desktop app"
-            VALUE "FileVersion",      "1.0.1"
+            VALUE "FileVersion",      "1.0.2"
             VALUE "InternalName",     "version.dll"
             VALUE "LegalCopyright",   "MIT License; uses Microsoft Detours (MIT)"
             VALUE "OriginalFilename", "version.dll"
             VALUE "ProductName",      "Discord Proxifier"
-            VALUE "ProductVersion",   "dp-1.0.1"
+            VALUE "ProductVersion",   "dp-1.0.2"
         END
     END
     BLOCK "VarFileInfo"

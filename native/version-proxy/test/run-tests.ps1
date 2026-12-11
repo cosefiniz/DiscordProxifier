@@ -39,6 +39,8 @@ $p = Read (Join-Path $r 'app-1.0.0\result.txt'); $c = Read (Join-Path $r 'app-1.
 Check 'real version.dll functions work (forwarding)' ([int]$p.versize -gt 0) "GetFileVersionInfoSizeW = $($p.versize)"
 Check 'our version.dll is the one loaded' ($p.version_dll -like '*app-1.0.0\version.dll') $p.version_dll
 Check 'HTTPS_PROXY answered for the updater' ($p.https_proxy -eq $proxy) $p.https_proxy
+Check 'system proxy answered (RegGetValueW, Discord 1.0.9273+)' ($p.reg_enable -eq '1' -and $p.reg_server -eq '127.0.0.1:42212') "$($p.reg_enable) $($p.reg_server)"
+Check 'system proxy answered (RegOpenKeyExW + RegQueryValueExW, size query)' ($p.regq_enable -eq '1' -and $p.regq_server -eq '127.0.0.1:42212') "$($p.regq_enable) $($p.regq_server)"
 Check 'real environment block unchanged (no leak to children)' ($c.cmd -and $true) 'see next'
 Check 'restart gets --proxy-server' ($c.cmd -like "*--proxy-server=$proxy*") $c.cmd
 Check 'DLL copied into the new app-1.0.1 folder' (Test-Path (Join-Path $r 'app-1.0.1\version.dll')) ''
@@ -78,6 +80,8 @@ Start-Sleep 1
 $p = Read (Join-Path $r 'app-1.0.0\result.txt'); $c = Read (Join-Path $r 'app-1.0.1\result.txt')
 Check 'no proxy: no HTTPS_PROXY, no flag, no copy' ($p.https_proxy -eq '(none)' -and -not ($c.cmd -like '*--proxy-server*') -and -not (Test-Path (Join-Path $r 'app-1.0.1\version.dll'))) "$($p.https_proxy) / $($c.cmd)"
 Check 'no proxy: real functions still work' ([int]$p.versize -gt 0) $p.versize
+$realServer = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -Name ProxyServer -ErrorAction SilentlyContinue).ProxyServer
+Check 'no proxy: system proxy left to the registry' ($p.reg_server -ne '127.0.0.1:42212' -and ($p.reg_server -eq $realServer -or ($p.reg_server -eq '(none)' -and -not $realServer))) "$($p.reg_enable) $($p.reg_server)"
 
 # 6. A proxy.ini next to the exe/DLL is ignored (no file-based side door): without
 #    --proxy-server the DLL hooks nothing, even when proxy.ini names a proxy.

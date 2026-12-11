@@ -21,15 +21,15 @@
                                         "path":  "dist/wireproxy.exe"
                                     },
                   "x64/version.dll":  {
-                                          "version":  "dp-1.0.1",
-                                          "sha256":  "0808df4d259e5f779632b58ecd3d5a3416683c6ad8c207ba8789d5dc2da473ef",
-                                          "size":  193024,
+                                          "version":  "dp-1.0.2",
+                                          "sha256":  "b3872c06d37f00ec922a929467a03c17ec46562268e66950095a5dd399aa3186",
+                                          "size":  198144,
                                           "path":  "dist/x64/version.dll"
                                       },
                   "x86/version.dll":  {
-                                          "version":  "dp-1.0.1",
-                                          "sha256":  "71276c3ee6d36edd52a1c592a7a7cf4fc5d1daff961b197fa39331da1929fc62",
-                                          "size":  134144,
+                                          "version":  "dp-1.0.2",
+                                          "sha256":  "4a7a53b56d4714f9a062dc670f6b0fb01d87331edb48046e9ee4286c7cd252b6",
+                                          "size":  138752,
                                           "path":  "dist/x86/version.dll"
                                       },
                   "bridges.json":  {
