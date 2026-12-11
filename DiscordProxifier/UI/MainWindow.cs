@@ -39,7 +39,7 @@ namespace DiscordUnblocker
 
         // Errors, bottom bar, notifications
         readonly ErrorCard errorCard;
-        readonly FlatButton testButton, logsButton, settingsButton;
+        readonly FlatButton testButton, downloadsButton, logsButton, settingsButton;
         readonly Toast toast;
         readonly Timer timer;
         LogsWindow logsWindow;
@@ -123,11 +123,13 @@ namespace DiscordUnblocker
             // Bottom bar
             testButton = new FlatButton { Glyph = Theme.Glyph.Test, Font = Theme.Small };
             testButton.Click += async (s, e) => await app.RunTest();
+            downloadsButton = new FlatButton { Glyph = Theme.Glyph.Download, Font = Theme.Small };
+            downloadsButton.Click += (s, e) => ShowDownloads("attachments");
             logsButton = new FlatButton { Glyph = Theme.Glyph.Logs, Font = Theme.Small };
             logsButton.Click += (s, e) => ShowLogs();
             settingsButton = new FlatButton { Glyph = Theme.Glyph.Settings, Font = Theme.Small };
             settingsButton.Click += (s, e) => app.OpenSettings(null);
-            Controls.AddRange(new Control[] { testButton, logsButton, settingsButton });
+            Controls.AddRange(new Control[] { testButton, downloadsButton, logsButton, settingsButton });
 
             toast = new Toast();
             Controls.Add(toast);
@@ -297,9 +299,23 @@ namespace DiscordUnblocker
             }
         }
 
+        DownloadsWindow downloadsWindow;
+        readonly ToolTip downloadsTip = new ToolTip();
+
         public void ShowDownloads(string tab)
         {
-            // Classic downloads window: added with the Classic task.
+            if (downloadsWindow == null || downloadsWindow.IsDisposed)
+            {
+                downloadsWindow = new DownloadsWindow(app, tab);
+                downloadsWindow.Show();
+            }
+            else
+            {
+                if (downloadsWindow.WindowState == FormWindowState.Minimized)
+                    downloadsWindow.WindowState = FormWindowState.Normal;
+                downloadsWindow.SelectTab(tab);
+                downloadsWindow.Activate();
+            }
         }
 
         public void ShowLogs()
@@ -353,6 +369,7 @@ namespace DiscordUnblocker
             shortcutToggle.Text = L.T("client.shortcut");
             testButton.Text = L.T("btn.test");
             logsButton.Text = L.T("btn.logs");
+            downloadsTip.SetToolTip(downloadsButton, L.T("dl.title")); // icon only: four labelled buttons don't fit the bar
             settingsButton.Text = L.T("btn.settings");
             new ToolTip().SetToolTip(trayButton, L.T("tip.tray"));
             if (errorCard.Visible)
@@ -419,13 +436,14 @@ namespace DiscordUnblocker
             // Bottom bar
             y += Theme.S(14);
             int bh = Theme.S(32);
-            foreach (FlatButton b in new[] { testButton, logsButton, settingsButton })
+            foreach (FlatButton b in new[] { testButton, downloadsButton, logsButton, settingsButton })
             {
                 b.Height = bh;
                 b.Width = b.PreferredWidth() + Theme.S(6);
             }
             testButton.Location = new Point(pad, y);
-            logsButton.Location = new Point(testButton.Right + Theme.S(8), y);
+            downloadsButton.Location = new Point(testButton.Right + Theme.S(8), y);
+            logsButton.Location = new Point(downloadsButton.Right + Theme.S(8), y);
             settingsButton.Location = new Point(pad + inner - settingsButton.Width, y);
             y += bh + pad;
 

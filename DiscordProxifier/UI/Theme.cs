@@ -85,6 +85,7 @@ namespace DiscordUnblocker
             public const string Copy = "";
             public const string Folder = "";
             public const string Bolt = "";
+            public const string Download = "\uE896";
             public const string Link = "";
             public const string ChevronDown = "";
         }

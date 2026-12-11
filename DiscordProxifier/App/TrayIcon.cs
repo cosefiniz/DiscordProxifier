@@ -9,7 +9,7 @@ namespace DiscordUnblocker
         readonly AppController app;
         readonly NotifyIcon icon;
         readonly ContextMenuStrip menu;
-        readonly ToolStripMenuItem status, connect, switchMode, launch, show, exit;
+        readonly ToolStripMenuItem status, connect, switchMode, launch, downloads, show, exit;
 
         public TrayIcon(AppController app)
         {
@@ -21,12 +21,14 @@ namespace DiscordUnblocker
             switchMode.Click += async (s, e) => await app.SwitchToNextMode();
             launch = new ToolStripMenuItem();
             launch.Click += async (s, e) => await app.LaunchSelected();
+            downloads = new ToolStripMenuItem();
+            downloads.Click += (s, e) => app.OpenDownloads("attachments");
             show = new ToolStripMenuItem();
             show.Click += (s, e) => app.ShowFromTray();
             exit = new ToolStripMenuItem();
             exit.Click += (s, e) => app.Exit();
             menu = new ContextMenuStrip { Renderer = new DarkMenuRenderer(), Font = Theme.Body };
-            menu.Items.AddRange(new ToolStripItem[] { status, new ToolStripSeparator(), connect, switchMode, launch, new ToolStripSeparator(), show, exit });
+            menu.Items.AddRange(new ToolStripItem[] { status, new ToolStripSeparator(), connect, switchMode, launch, downloads, new ToolStripSeparator(), show, exit });
             // Liquid Glass: its own glass menu on right-click; classic: the dark menu strip.
             bool glass = app.Config.Appearance != "classic";
             icon = new NotifyIcon
@@ -49,6 +51,7 @@ namespace DiscordUnblocker
         public void ApplyTexts()
         {
             show.Text = L.T("tray.show");
+            downloads.Text = L.T("tray.downloads");
             launch.Text = L.T("tray.launch");
             exit.Text = L.T("tray.exit");
         }

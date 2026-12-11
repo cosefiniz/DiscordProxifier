@@ -9,6 +9,7 @@ namespace DiscordUnblocker
     public class StepRow : DrawnControl
     {
         public string Title = "", Detail = "";
+        public string RunningText; // shown while running; null = "Checking…"
         public int Status = -1; // -1 running, 0 ok, 1 warning, 2 failed
         float phase;
         readonly Action tick;
@@ -72,7 +73,7 @@ namespace DiscordUnblocker
             Theme.DrawText(g, DetailText, Theme.Small, new Rectangle(Theme.S(30), Theme.S(24), Width - Theme.S(30), Math.Max(Theme.S(18), Height - Theme.S(26))), Theme.TextMuted, DetailFlags);
         }
 
-        string DetailText => Status < 0 ? L.T("repair.running") : Detail;
+        string DetailText => Status < 0 ? (RunningText ?? L.T("repair.running")) : Detail;
         const TextFormatFlags DetailFlags = TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.EndEllipsis;
 
         // Height for this width: one detail line as before (46), more when the detail wraps.
