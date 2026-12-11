@@ -1648,19 +1648,19 @@ namespace DiscordUnblocker
             }, TaskScheduler.FromCurrentSynchronizationContext());
         }
 
-        public async Task LaunchSelected()
+        public async Task<bool> LaunchSelected()
         {
             if (Selected == null)
             {
                 ShowError(AppError.For("DP-501"));
-                return;
+                return false;
             }
             if (!Proxy.IsRunning)
             {
                 // Discord launched before the proxy is up hangs on "Starting"; connect first.
                 await Connect();
                 if (!Proxy.IsRunning)
-                    return;
+                    return false;
             }
             launchDeferred = false; // launching now (e.g. from the tray while the notice is open): nothing owed later
             Launching = true;
@@ -1675,7 +1675,7 @@ namespace DiscordUnblocker
             if (!ok)
             {
                 ShowError(AppError.For("DP-503", error));
-                return;
+                return false;
             }
             if (HelperBroken)
             {
@@ -1693,6 +1693,7 @@ namespace DiscordUnblocker
             }
             await Task.Delay(4000);
             PollClient();
+            return true;
         }
 
         // ---------------- settings ----------------
@@ -1731,8 +1732,8 @@ namespace DiscordUnblocker
         public bool Installing { get; private set; }
 
         // Downloads the official installer through the route, checks Discord's signature, runs it,
-        // waits for the install to appear and starts it through the proxy. The installer starts
-        // Discord directly on its own; LaunchSelected then restarts it through the proxy.
+        // waits for the install to appear and starts it through the proxy (InstallFlow). ct stops
+        // only the download: once the installer runs, Discord must still be restarted through the proxy.
         public async Task<bool> InstallDiscordAsync(string channel, DownloadItem progress, Action<InstallStep, string> report, CancellationToken ct)
         {
             if (Installing)
@@ -1743,6 +1744,53 @@ namespace DiscordUnblocker
             {
                 if (progress.State == DownloadState.Done)
                     report(InstallStep.Checking, null);
+            };
+            Func<DiscordClient> find = () => Discord.Scan(Config.CustomClientRoots).FirstOrDefault(c => c.Flavor == flavor && c.LatestAppDir != null
+                && System.IO.File.Exists(System.IO.Path.Combine(c.LatestAppDir, c.ExeName)));
+            var flow = new InstallFlow
+            {
+                Download = async t =>
+                {
+                    progress.Changed += checking;
+                    try
+                    {
+                        return await new DiscordInstaller(downloader, Logger).DownloadAsync(channel, progress, t);
+                    }
+                    finally
+                    {
+                        progress.Changed -= checking;
+                    }
+                },
+                RunInstaller = path =>
+                {
+                    Logger.Log($"Running the Discord installer ({channel})");
+                    return Task.Run(() =>
+                    {
+                        using (Process p = Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }))
+                        {
+                            if (p == null)
+                                return 0;
+                            p.WaitForExit();
+                            return p.ExitCode;
+                        }
+                    });
+                },
+                InstalledAppDir = () => find()?.LatestAppDir,
+                Launch = async () =>
+                {
+                    DiscordClient found = find();
+                    Rescan();
+                    DiscordClient pick = (found == null ? null : Clients.FirstOrDefault(c => c.Key == found.Key)) ?? Clients.FirstOrDefault(c => c.Flavor == flavor);
+                    if (pick == null)
+                        return false;
+                    Select(pick);
+                    // Give the installer's own (direct) start a moment to show up, so Launch restarts it
+                    // through the proxy instead of starting a second copy beside it.
+                    for (int i = 0; i < 15 && Discord.GetState(pick, Config.GostPort) == ClientState.Stopped; i++)
+                        await Task.Delay(1000);
+                    return await LaunchSelected();
+                },
+                Log = s => Logger.Log(s),
             };
             try
             {
@@ -1755,51 +1803,7 @@ namespace DiscordUnblocker
                         return false;
                     }
                 }
-                report(InstallStep.Downloading, null);
-                progress.Changed += checking;
-                string path = await new DiscordInstaller(downloader, Logger).DownloadAsync(channel, progress, ct);
-                progress.Changed -= checking;
-
-                report(InstallStep.Installing, null);
-                Logger.Log($"Running the Discord installer ({channel})");
-                using (Process p = Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }))
-                {
-                    await Task.Run(() =>
-                    {
-                        while (!p.WaitForExit(500))
-                            ct.ThrowIfCancellationRequested();
-                    });
-                }
-                DiscordClient found = null;
-                DateTime deadline = DateTime.UtcNow.AddMinutes(10);
-                while (true)
-                {
-                    found = Discord.Scan(Config.CustomClientRoots).FirstOrDefault(c => c.Flavor == flavor && c.LatestAppDir != null
-                        && System.IO.File.Exists(System.IO.Path.Combine(c.LatestAppDir, c.ExeName)));
-                    if (found != null)
-                        break;
-                    if (DateTime.UtcNow > deadline)
-                    {
-                        Logger.Log($"Discord installer ({channel}) exited but no {flavor} install appeared", LogType.ERROR);
-                        report(InstallStep.Failed, L.T("dl.err.installtimeout"));
-                        return false;
-                    }
-                    await Task.Delay(2000, ct);
-                }
-                Logger.Log($"Discord installed: {found.DisplayName} in {found.LatestAppDir}");
-
-                report(InstallStep.Starting, null);
-                Rescan();
-                DiscordClient pick = Clients.FirstOrDefault(c => c.Key == found.Key) ?? Clients.FirstOrDefault(c => c.Flavor == flavor);
-                if (pick != null)
-                    Select(pick);
-                // Give the installer's own (direct) start a moment to show up, so Launch restarts it
-                // through the proxy instead of starting a second copy beside it.
-                for (int i = 0; i < 15 && pick != null && Discord.GetState(pick, Config.GostPort) == ClientState.Stopped; i++)
-                    await Task.Delay(1000, ct);
-                await LaunchSelected();
-                report(InstallStep.Done, null);
-                return true;
+                return await flow.RunAsync(report, ct);
             }
             catch (OperationCanceledException)
             {
@@ -1819,7 +1823,6 @@ namespace DiscordUnblocker
             }
             finally
             {
-                progress.Changed -= checking;
                 Installing = false;
             }
         }

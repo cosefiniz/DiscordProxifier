@@ -17,6 +17,59 @@ namespace DiscordUnblocker
         Failed
     }
 
+    // What happens after the installer is downloaded: run it, wait for the install, start Discord
+    // through the proxy. The steps are passed in, so the flow can be checked without a real installer.
+    public class InstallFlow
+    {
+        public Func<CancellationToken, Task<string>> Download; // verified installer path; throws InstallFailure / OperationCanceledException
+        public Func<string, Task<int>> RunInstaller;           // runs it to the end, returns the exit code
+        public Func<string> InstalledAppDir;                   // newest app-* folder of this flavour, null if not installed
+        public Func<Task<bool>> Launch;                        // select the install and start it through the proxy
+        public Action<string> Log = s => { };
+        public TimeSpan InstallWait = TimeSpan.FromMinutes(10); // the installer may exit before the files are in place
+        public TimeSpan FailedWait = TimeSpan.FromSeconds(15);  // after a non-zero exit code
+        public TimeSpan PollInterval = TimeSpan.FromSeconds(2);
+
+        // ct stops only the download. Once the installer runs, the flow always finishes: the installer
+        // starts Discord directly on its own, and only Launch restarts it through the proxy.
+        public async Task<bool> RunAsync(Action<InstallStep, string> report, CancellationToken ct)
+        {
+            report(InstallStep.Downloading, null);
+            string path = await Download(ct);
+            report(InstallStep.Installing, null);
+            string before = InstalledAppDir();
+            int code = await RunInstaller(path);
+            Log($"Discord installer exited with code {code}");
+            DateTime deadline = DateTime.UtcNow + (code == 0 ? InstallWait : FailedWait);
+            while (true)
+            {
+                string now = InstalledAppDir();
+                // Exit code 0 accepts an install that was already there (a reinstall of the same
+                // version); otherwise only a new app folder counts.
+                if (now != null && (code == 0 || !string.Equals(now, before, StringComparison.OrdinalIgnoreCase)))
+                {
+                    Log("Discord installed: " + now);
+                    break;
+                }
+                if (DateTime.UtcNow > deadline)
+                {
+                    Log("No new Discord install appeared after the installer");
+                    report(InstallStep.Failed, code == 0 ? L.T("dl.err.installtimeout") : L.F("dl.err.installfailed", code));
+                    return false;
+                }
+                await Task.Delay(PollInterval);
+            }
+            report(InstallStep.Starting, null);
+            if (!await Launch())
+            {
+                report(InstallStep.Failed, L.T("dl.err.launch"));
+                return false;
+            }
+            report(InstallStep.Done, null);
+            return true;
+        }
+    }
+
     // A failure with a message for the user (already localized).
     public class InstallFailure : Exception
     {

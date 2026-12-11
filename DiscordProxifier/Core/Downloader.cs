@@ -102,8 +102,14 @@ namespace DiscordUnblocker
         static readonly string[] ExecutableExtensions =
         {
             ".exe", ".msi", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".jse", ".wsf", ".scr", ".com", ".pif",
-            ".lnk", ".jar", ".reg", ".hta", ".cpl", ".msc",
+            ".lnk", ".jar", ".reg", ".hta", ".cpl", ".msc", ".vbe", ".wsh", ".wsc", ".url", ".website", ".chm",
+            ".msp", ".mst", ".appx", ".appxbundle", ".msix", ".msixbundle", ".appinstaller", ".application",
+            ".appref-ms", ".scf", ".settingcontent-ms", ".psm1", ".psd1", ".py", ".pyw", ".iso", ".img", ".vhd", ".vhdx",
         };
+
+        // Windows' own list of types that are dangerous to open (kept current by Windows).
+        [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)]
+        static extern bool AssocIsDangerous(string assoc);
 
         // proxyPort: the local proxy's port while connected, 0 when not.
         public Downloader(Logger logger, Func<int> proxyPort) : this(logger, proxyPort, null) { }
@@ -137,7 +143,18 @@ namespace DiscordUnblocker
         public static bool IsExecutableName(string name)
         {
             string ext = Path.GetExtension(name ?? "").ToLowerInvariant();
-            return ExecutableExtensions.Contains(ext);
+            if (ext.Length == 0)
+                return false;
+            if (ExecutableExtensions.Contains(ext))
+                return true;
+            try
+            {
+                return AssocIsDangerous(ext);
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
@@ -273,7 +290,8 @@ namespace DiscordUnblocker
                         MarkOfTheWeb(path, item.Url);
                         item.State = DownloadState.Done;
                         item.BytesPerSecond = 0;
-                        logger.Log($"Downloaded {item.FileName} ({item.Received} bytes) from {item.Url.Host}");
+                        // No file name: the log goes into the diagnostic report, which users share.
+                        logger.Log($"Downloaded a {Path.GetExtension(item.FileName)} file ({item.Received} bytes) from {item.Url.Host}");
                         item.Raise();
                     }
                 }

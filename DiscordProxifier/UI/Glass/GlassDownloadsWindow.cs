@@ -136,7 +136,8 @@ namespace DiscordUnblocker.Glass
             };
             Closing += (s, e) =>
             {
-                // A running installer flow finishes on its own; closing only stops the download part.
+                // Closing stops only the installer download; once the installer runs, the flow still
+                // restarts Discord through the proxy (InstallFlow).
                 if (app.Installing && installCts != null && !GlassPreview.Active)
                     installCts.Cancel();
             };
