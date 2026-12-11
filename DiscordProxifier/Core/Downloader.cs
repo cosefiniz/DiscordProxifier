@@ -137,12 +137,16 @@ namespace DiscordUnblocker
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
         }
 
-        public async Task RunAsync(DownloadItem item, string folder, CancellationToken ct)
+        // fixedName: save under this name and replace an older file (the installer); otherwise the
+        // server's name, made unique.
+        public async Task RunAsync(DownloadItem item, string folder, CancellationToken ct, string fixedName = null)
         {
             string part = null;
             bool writing = false; // an IOException while writing is the disk's fault, while reading the route's
             item.State = DownloadState.Running;
             item.Error = null;
+            item.Received = 0;
+            item.Total = -1;
             item.Raise();
             try
             {
@@ -193,9 +197,18 @@ namespace DiscordUnblocker
                                 Fail(item, "dl.err.http", code);
                             return;
                         }
-                        string name = NameFor(resp, url);
                         Directory.CreateDirectory(folder);
-                        string path = UniquePath(folder, name);
+                        string path;
+                        if (fixedName != null)
+                        {
+                            path = Path.Combine(folder, fixedName);
+                            writing = true;
+                            File.Delete(path);
+                            File.Delete(path + ".part");
+                            writing = false;
+                        }
+                        else
+                            path = UniquePath(folder, NameFor(resp, url));
                         item.FileName = Path.GetFileName(path);
                         item.FilePath = path;
                         item.IsExecutable = IsExecutableName(item.FileName);

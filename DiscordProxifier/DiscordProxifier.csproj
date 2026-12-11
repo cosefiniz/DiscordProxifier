@@ -79,6 +79,7 @@
     <Compile Include="Core\Diagnostics.cs" />
     <Compile Include="Core\DiscordClients.cs" />
     <Compile Include="Core\Downloader.cs" />
+    <Compile Include="Core\DiscordInstaller.cs" />
     <Compile Include="Core\Errors.cs" />
     <Compile Include="Core\LocalHttpProxy.cs" />
     <Compile Include="Core\Logger.cs" />

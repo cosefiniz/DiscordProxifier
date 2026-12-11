@@ -316,6 +316,8 @@ namespace DiscordUnblocker
             ["dl.err.http"] = new[] { "Discord answered HTTP {0}", "Discord HTTP {0} ile yanıt verdi" },
             ["dl.err.timeout"] = new[] { "The download stopped: the route is slow or down. Try again", "İndirme durdu: yol yavaş ya da kopuk. Yeniden deneyin" },
             ["dl.err.disk"] = new[] { "Couldn't save the file (disk full or no permission)", "Dosya kaydedilemedi (disk dolu ya da izin yok)" },
+            ["dl.err.signature"] = new[] { "Refused: the downloaded installer is not signed by Discord", "Reddedildi: indirilen kurulum dosyası Discord imzalı değil" },
+            ["dl.err.installtimeout"] = new[] { "The installer finished but Discord didn't appear. Try again", "Kurulum bitti ama Discord görünmedi. Yeniden deneyin" },
             ["dl.canceled"] = new[] { "Canceled", "İptal edildi" },
             ["DP-203.t"] = new[] { "Tor couldn't connect, even with bridges", "Tor köprülerle de bağlanamadı" },
             ["DP-203.d"] = new[] { "Tor and its built-in bridges (obfs4, snowflake, meek) didn't get through on this network. Try another route, or add bridges from bridges.torproject.org.", "Tor ve yerleşik köprüleri (obfs4, snowflake, meek) bu ağda geçemedi. Başka bir yol deneyin ya da bridges.torproject.org'dan köprü ekleyin." },
