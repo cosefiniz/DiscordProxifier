@@ -95,6 +95,7 @@ namespace DiscordUnblocker
     {
         readonly Logger logger;
         readonly Func<int> proxyPort;
+        readonly Func<bool> tlsHelperMissing;
         static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(30);
         const int MaxRedirects = 5;
 
@@ -105,10 +106,32 @@ namespace DiscordUnblocker
         };
 
         // proxyPort: the local proxy's port while connected, 0 when not.
-        public Downloader(Logger logger, Func<int> proxyPort)
+        public Downloader(Logger logger, Func<int> proxyPort) : this(logger, proxyPort, null) { }
+
+        // tlsHelperMissing: true while the Direct route has no helper. .NET's client speaks TLS 1.2
+        // (SChannel on Windows 10), which the Direct route only carries through a helper, so the
+        // download can't go out then and the user is told to switch routes.
+        public Downloader(Logger logger, Func<int> proxyPort, Func<bool> tlsHelperMissing)
         {
             this.logger = logger;
             this.proxyPort = proxyPort;
+            this.tlsHelperMissing = tlsHelperMissing;
+        }
+
+        public static string FormatSize(long bytes)
+        {
+            if (bytes < 1024)
+                return bytes + " B";
+            string[] units = { "KB", "MB", "GB" };
+            double v = bytes;
+            int i = -1;
+            do
+            {
+                v /= 1024;
+                i++;
+            }
+            while (v >= 1024 && i < units.Length - 1);
+            return v.ToString(v < 10 ? "0.0" : "0", System.Globalization.CultureInfo.InvariantCulture) + " " + units[i];
         }
 
         public static bool IsExecutableName(string name)
@@ -273,7 +296,7 @@ namespace DiscordUnblocker
             catch (Exception ex)
             {
                 logger.Log("Download failed: " + ex.GetBaseException().Message, LogType.WARNING);
-                Fail(item, Port() == 0 ? "dl.err.offline" : "dl.err.timeout", null);
+                Fail(item, Port() == 0 ? "dl.err.offline" : HelperMissing() ? "dl.err.helper" : "dl.err.timeout", null);
             }
             finally
             {
@@ -285,6 +308,18 @@ namespace DiscordUnblocker
                     }
                     catch { }
                 }
+            }
+        }
+
+        bool HelperMissing()
+        {
+            try
+            {
+                return tlsHelperMissing != null && tlsHelperMissing();
+            }
+            catch
+            {
+                return false;
             }
         }
 

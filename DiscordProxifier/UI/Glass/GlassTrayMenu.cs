@@ -127,6 +127,11 @@ namespace DiscordUnblocker.Glass
             }
             Separator();
             Item(Glyph.Play, L.T("tray.launch"), app.Selected != null && !app.Launching, async () => await app.LaunchSelected());
+            Item(Glyph.Download, L.T("tray.downloads"), true, () =>
+            {
+                app.OpenDownloads("attachments");
+                return System.Threading.Tasks.Task.CompletedTask;
+            });
             Item("\uE8A7", L.T("tray.show"), true, () =>
             {
                 app.ShowFromTray();

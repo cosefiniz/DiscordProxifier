@@ -186,8 +186,11 @@ namespace DiscordUnblocker.Glass
             var tools = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(4) };
             testButton = ToolButton(Glyph.Test, async () => await app.RunTest());
             logsButton = ToolButton(Glyph.Logs, ShowLogs);
+            GlassButton downloadsButton = ToolButton(Glyph.Download, () => ShowDownloads("attachments"));
+            downloadsButton.ToolTip = L.T("dl.title");
             settingsButton = ToolButton(Glyph.Settings, () => app.OpenSettings(null));
             tools.Children.Add(testButton);
+            tools.Children.Add(downloadsButton);
             tools.Children.Add(logsButton);
             tools.Children.Add(settingsButton);
             content.Children.Add(new GlassPane(28) { Child = tools, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 14, 0, 0) });
@@ -393,9 +396,28 @@ namespace DiscordUnblocker.Glass
                 await running; // only if the dialog ended early (app shutdown)
         }
 
+        GlassDownloadsWindow downloadsWindow;
+
         public void ShowDownloads(string tab)
         {
-            // Liquid Glass downloads window: added with the Glass task.
+            if (downloadsWindow == null)
+            {
+                var w = new GlassDownloadsWindow(app, tab);
+                w.Closed += (s, e) =>
+                {
+                    if (downloadsWindow == w)
+                        downloadsWindow = null;
+                };
+                downloadsWindow = w;
+                w.Show();
+            }
+            else
+            {
+                if (downloadsWindow.WindowState == WindowState.Minimized)
+                    downloadsWindow.WindowState = WindowState.Normal;
+                downloadsWindow.SelectTab(tab);
+                downloadsWindow.Activate();
+            }
         }
 
         public void ShowLogs()

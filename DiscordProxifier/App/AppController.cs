@@ -144,7 +144,8 @@ namespace DiscordUnblocker
             Proxy.HelperChanged += () => Post(OnHelperChanged);
             Discord = new DiscordClients(logger, AppSetup.DataDir);
             Updater = new Updater(logger, AppSetup.DataDir);
-            downloader = new Downloader(logger, () => Proxy.IsRunning ? int.Parse(Config.GostPort) : 0);
+            downloader = new Downloader(logger, () => Proxy.IsRunning ? int.Parse(Config.GostPort) : 0,
+                () => Proxy.Direct != null && Proxy.Direct.HelperStatus == DirectBackend.HelperState.Broken);
             Downloads = new DownloadQueue(downloader);
         }
 

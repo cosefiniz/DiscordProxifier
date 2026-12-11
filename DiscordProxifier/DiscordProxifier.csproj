@@ -108,6 +108,7 @@
     <Compile Include="UI\Glass\GlassControls.cs" />
     <Compile Include="UI\Glass\GlassDialog.cs" />
     <Compile Include="UI\Glass\GlassLogsWindow.cs" />
+    <Compile Include="UI\Glass\GlassDownloadsWindow.cs" />
     <Compile Include="UI\Glass\GlassMainWindow.cs" />
     <Compile Include="UI\Glass\GlassMenu.cs" />
     <Compile Include="UI\Glass\GlassNoticeWindow.cs" />
