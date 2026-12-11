@@ -393,6 +393,11 @@ namespace DiscordUnblocker.Glass
                 await running; // only if the dialog ended early (app shutdown)
         }
 
+        public void ShowDownloads(string tab)
+        {
+            // Liquid Glass downloads window: added with the Glass task.
+        }
+
         public void ShowLogs()
         {
             if (logsWindow == null)

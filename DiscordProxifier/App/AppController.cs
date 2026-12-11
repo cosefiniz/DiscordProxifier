@@ -62,6 +62,7 @@ namespace DiscordUnblocker
         Task ShowRepairAsync(Func<IRepairView, Task> run, bool removal = false);
         bool ShowNotice();               // modal "Before you start"; true = "I understand"
         void ShowLogs();
+        void ShowDownloads(string tab);  // "attachments" or "install"
         void ShowWindow();
         void HideWindow();
         void Shutdown();                 // end the UI message loop
@@ -143,7 +144,11 @@ namespace DiscordUnblocker
             Proxy.HelperChanged += () => Post(OnHelperChanged);
             Discord = new DiscordClients(logger, AppSetup.DataDir);
             Updater = new Updater(logger, AppSetup.DataDir);
+            Downloads = new DownloadQueue(new Downloader(logger, () => Proxy.IsRunning ? int.Parse(Config.GostPort) : 0));
         }
+
+        // Attachment downloads through the connected route (Downloads window).
+        public readonly DownloadQueue Downloads;
 
         public bool Exiting => exiting;
 
@@ -1712,6 +1717,11 @@ namespace DiscordUnblocker
         public void OpenLogs()
         {
             view.ShowLogs();
+        }
+
+        public void OpenDownloads(string tab)
+        {
+            view.ShowDownloads(tab);
         }
     }
 }

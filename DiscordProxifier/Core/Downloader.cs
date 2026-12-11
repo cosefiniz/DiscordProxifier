@@ -140,12 +140,13 @@ namespace DiscordUnblocker
         public async Task RunAsync(DownloadItem item, string folder, CancellationToken ct)
         {
             string part = null;
+            bool writing = false; // an IOException while writing is the disk's fault, while reading the route's
             item.State = DownloadState.Running;
             item.Error = null;
             item.Raise();
             try
             {
-                int port = proxyPort();
+                int port = Port();
                 if (port == 0)
                 {
                     Fail(item, "dl.err.offline", null);
@@ -213,7 +214,9 @@ namespace DiscordUnblocker
                                 int n = await WithTimeout(src.ReadAsync(buf, 0, buf.Length, linked.Token), linked.Token);
                                 if (n == 0)
                                     break;
+                                writing = true;
                                 await dst.WriteAsync(buf, 0, n, linked.Token);
+                                writing = false;
                                 item.Received += n;
                                 double now = clock.Elapsed.TotalSeconds;
                                 if (now - lastTick >= 0.25)
@@ -227,7 +230,9 @@ namespace DiscordUnblocker
                         }
                         if (item.Total >= 0 && item.Received != item.Total)
                             throw new IOException("incomplete download");
+                        writing = true;
                         File.Move(part, path);
+                        writing = false;
                         part = null;
                         MarkOfTheWeb(path, item.Url);
                         item.State = DownloadState.Done;
@@ -247,15 +252,15 @@ namespace DiscordUnblocker
             {
                 Fail(item, "dl.err.timeout", null);
             }
-            catch (IOException ex) when (part != null && !(ex.InnerException is WebException))
+            catch (Exception ex) when (writing)
             {
                 logger.Log("Download write failed: " + ex.Message, LogType.WARNING);
-                Fail(item, ex.Message == "incomplete download" ? "dl.err.timeout" : "dl.err.disk", null);
+                Fail(item, "dl.err.disk", null);
             }
             catch (Exception ex)
             {
                 logger.Log("Download failed: " + ex.GetBaseException().Message, LogType.WARNING);
-                Fail(item, proxyPort() == 0 ? "dl.err.offline" : "dl.err.timeout", null);
+                Fail(item, Port() == 0 ? "dl.err.offline" : "dl.err.timeout", null);
             }
             finally
             {
@@ -267,6 +272,19 @@ namespace DiscordUnblocker
                     }
                     catch { }
                 }
+            }
+        }
+
+        // 0 when not connected, or when the lookup itself fails.
+        int Port()
+        {
+            try
+            {
+                return proxyPort();
+            }
+            catch
+            {
+                return 0;
             }
         }
 

@@ -297,6 +297,11 @@ namespace DiscordUnblocker
             }
         }
 
+        public void ShowDownloads(string tab)
+        {
+            // Classic downloads window: added with the Classic task.
+        }
+
         public void ShowLogs()
         {
             if (logsWindow == null || logsWindow.IsDisposed)
