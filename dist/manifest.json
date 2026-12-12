@@ -1,5 +1,5 @@
 {
-    "appVersion":  "4.2.0",
+    "appVersion":  "4.2.1",
     "appDownload":  "https://github.com/cosefiniz/DiscordProxifier/releases/latest",
     "files":  {
                   "Tor.zip":  {
@@ -39,10 +39,10 @@
                                        "path":  "dist/bridges.json"
                                    },
                   "DiscordProxifier.exe":  {
-                                               "version":  "4.2.0",
-                                               "sha256":  "ff96b97d07c94704fd9384565246235d399c17c557be05355ffd8d71a339faf0",
-                                               "size":  1089536,
-                                               "url":  "https://github.com/cosefiniz/DiscordProxifier/releases/download/v4.2.0/DiscordProxifier.exe"
+                                               "version":  "4.2.1",
+                                               "sha256":  "945291934fd3291ad2b3fca46132ef28ce4277ce2867220804a86f9c7a6a76cf",
+                                               "size":  1090048,
+                                               "url":  "https://github.com/cosefiniz/DiscordProxifier/releases/download/v4.2.1/DiscordProxifier.exe"
                                            }
               }
 }
