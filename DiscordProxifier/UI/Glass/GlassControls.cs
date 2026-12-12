@@ -218,6 +218,18 @@ namespace DiscordUnblocker.Glass
             Unloaded += (s, e) => GlassTheme.Changed -= retone;
         }
 
+        double? sidePadding;
+
+        // Space left and right of the content; the default depends on the height. Narrower in the toolbar.
+        public double SidePadding
+        {
+            set
+            {
+                sidePadding = value;
+                Text = Text;
+            }
+        }
+
         public string Text
         {
             get { return label.Text; }
@@ -226,7 +238,7 @@ namespace DiscordUnblocker.Glass
                 G.SetText(label, value);
                 label.Visibility = string.IsNullOrEmpty(value) ? Visibility.Collapsed : Visibility.Visible;
                 icon.Margin = new Thickness(0, 0, string.IsNullOrEmpty(value) ? 0 : 7, 0);
-                double pad = Height >= 30 ? 16 : 12;
+                double pad = sidePadding ?? (Height >= 30 ? 16 : 12);
                 content.Margin = kind == ButtonKind.Icon || string.IsNullOrEmpty(value) ? new Thickness(0) : new Thickness(pad, 0, pad, 0);
             }
         }

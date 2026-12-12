@@ -52,7 +52,7 @@ namespace DiscordUnblocker.Glass
         readonly LiquidToggle shortcut;
 
         // Toolbar and notes
-        readonly GlassButton testButton, logsButton, settingsButton;
+        readonly GlassButton testButton, logsButton, downloadsButton, settingsButton;
         readonly Grid overlay;
         readonly GlassToast toast;
 
@@ -186,8 +186,7 @@ namespace DiscordUnblocker.Glass
             var tools = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(4) };
             testButton = ToolButton(Glyph.Test, async () => await app.RunTest());
             logsButton = ToolButton(Glyph.Logs, ShowLogs);
-            GlassButton downloadsButton = ToolButton(Glyph.Download, () => ShowDownloads("attachments"));
-            downloadsButton.ToolTip = L.T("dl.title");
+            downloadsButton = ToolButton(Glyph.Download, () => ShowDownloads("attachments"));
             settingsButton = ToolButton(Glyph.Settings, () => app.OpenSettings(null));
             tools.Children.Add(testButton);
             tools.Children.Add(downloadsButton);
@@ -248,7 +247,7 @@ namespace DiscordUnblocker.Glass
 
         GlassButton ToolButton(string glyph, Action click)
         {
-            var b = new GlassButton("", ButtonKind.Plain, glyph, 32);
+            var b = new GlassButton("", ButtonKind.Plain, glyph, 32) { SidePadding = 8 };
             b.Click += click;
             return b;
         }
@@ -309,6 +308,7 @@ namespace DiscordUnblocker.Glass
             G.SetText(shortcutText, L.T("client.shortcut"));
             testButton.Text = L.T("btn.test");
             logsButton.Text = L.T("btn.logs");
+            downloadsButton.Text = L.T("dl.title");
             settingsButton.Text = L.T("btn.settings");
             trayButton.ToolTip = L.T("tip.tray");
             minButton.ToolTip = L.T("tip.minimize");
